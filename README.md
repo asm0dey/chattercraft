@@ -11,7 +11,16 @@ Installs the program in `~/.local/bin` and a "Chattercraft" menu entry.
 Makes `target/Chattercraft.app`; drag it into Applications. Signing in through your company's
 single sign-on (the browser) needs the app opened from that bundle.
 
-Both need Rust from https://rustup.rs (macOS also the Xcode command line tools:
+## Windows (10 or later)
+    cargo build --release
+The program is `target\release\chattercraft.exe`. Signing in through single sign-on registers
+the browser's return link for your user the first time you use it.
+
+## Downloads
+Every push builds the app for all three systems; open the latest run under the repo's
+Actions tab and download it from "Artifacts".
+
+All need Rust from https://rustup.rs (macOS also the Xcode command line tools:
 `xcode-select --install`). Settings live in `~/.config/chattercraft` (Linux) or
 `~/Library/Application Support/chattercraft` (macOS); servers set up in the original desktop
 app are brought over on first start.
@@ -21,4 +30,4 @@ app are brought over on first start.
 runs the checks that need nothing else. One more test talks to a real Mattermost server and
 sets it up with sample users and messages: start one with
 `docker run -p 8065:8065 mattermost/mattermost-preview`, then run
-`cargo test -- --include-ignored`. GitHub runs both on every push (Linux and macOS).
+`cargo test -- --include-ignored`. GitHub runs them on every push (Linux, macOS and Windows).

@@ -51,6 +51,8 @@ enum Action {
 
 pub struct App {
     cfg: Config,
+    /// key presses a menu item asked for (Undo, Redo, Select All), given to the text box next frame
+    pending_keys: Vec<egui::Event>,
     tokens: Sessions,
     sessions: Vec<Session>,
     next_sid: u64,
@@ -97,6 +99,7 @@ impl App {
             frames: 0,
             shot_done: Arc::new(AtomicBool::new(false)),
             shot_requested: false,
+            pending_keys: vec![],
         };
         let urls: Vec<String> = app.cfg.servers.iter().map(|s| s.url.clone()).collect();
         for u in urls {
@@ -381,7 +384,7 @@ impl App {
         let active = self.active();
         let (_, fg) = shell_colors(self.cfg.dark_mode);
         ui.horizontal_centered(|ui| {
-            ui.add_space(4.0);
+            self.app_menu(ui, fg);
             let label = self.cfg.servers.get(active).map(|s| s.name.clone()).unwrap_or_else(|| APP_NAME.into());
             let total_other: i64 =
                 self.sessions.iter().enumerate().filter(|(i, _)| *i != active).map(|(_, s)| s.total_mentions()).sum();
@@ -944,6 +947,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.pending_keys.is_empty() {
+            let keys = std::mem::take(&mut self.pending_keys);
+            ctx.input_mut(|i| i.events.extend(keys));
+        }
+        self.shortcuts(&ctx);
         self.process_events(&ctx);
         self.update_title(&ctx);
         self.screenshot(&ctx);
@@ -2035,5 +2043,301 @@ mod tests {
     fn initials_of_names() {
         assert_eq!(initials("Design Studio"), "DS");
         assert_eq!(initials("bob"), "BO");
+    }
+}
+
+// ---------- the app menu (File, Edit, View, History, Window, Help), as the original's ----------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cmd {
+    Settings,
+    SignInToAnotherServer,
+    Exit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Reload,
+    ClearCacheAndReload,
+    Fullscreen,
+    ActualSize,
+    ZoomIn,
+    ZoomOut,
+    ClearDataForServer,
+    ClearAllData,
+    ToggleDarkMode,
+    Back,
+    Forward,
+    Minimize,
+    Zoom,
+    ShowServers,
+    Server(usize),
+    NextTab,
+    PreviousTab,
+    UserGuide,
+    ReportProblem,
+}
+
+const MAC: bool = cfg!(target_os = "macos");
+
+/// The original's accelerators (index.js menu template); CmdOrCtrl is egui's COMMAND.
+fn shortcut(cmd: Cmd) -> Option<egui::KeyboardShortcut> {
+    use egui::{KeyboardShortcut as K, Modifiers as M};
+    let cs = M::COMMAND | M::SHIFT;
+    let window_mods = if MAC { M::COMMAND | M::CTRL } else { M::CTRL | M::SHIFT };
+    Some(match cmd {
+        Cmd::Settings => K::new(M::COMMAND, Key::Comma),
+        Cmd::Exit => K::new(M::COMMAND, Key::Q),
+        Cmd::Undo => K::new(M::COMMAND, Key::Z),
+        Cmd::Redo => K::new(cs, Key::Z),
+        Cmd::Cut => K::new(M::COMMAND, Key::X),
+        Cmd::Copy => K::new(M::COMMAND, Key::C),
+        Cmd::Paste => K::new(M::COMMAND, Key::V),
+        Cmd::SelectAll => K::new(M::COMMAND, Key::A),
+        Cmd::Reload => K::new(M::COMMAND, Key::R),
+        Cmd::ClearCacheAndReload => K::new(cs, Key::R),
+        Cmd::Fullscreen if MAC => K::new(M::COMMAND | M::CTRL, Key::F),
+        Cmd::Fullscreen => K::new(M::NONE, Key::F11),
+        Cmd::ActualSize => K::new(M::COMMAND, Key::Num0),
+        Cmd::ZoomIn => K::new(M::COMMAND, Key::Equals),
+        Cmd::ZoomOut => K::new(M::COMMAND, Key::Minus),
+        Cmd::Back if MAC => K::new(M::COMMAND, Key::OpenBracket),
+        Cmd::Back => K::new(M::ALT, Key::ArrowLeft),
+        Cmd::Forward if MAC => K::new(M::COMMAND, Key::CloseBracket),
+        Cmd::Forward => K::new(M::ALT, Key::ArrowRight),
+        Cmd::ShowServers => K::new(window_mods, Key::S),
+        Cmd::Server(i) => K::new(window_mods, [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].get(i).copied()?),
+        Cmd::NextTab => K::new(M::CTRL, Key::Tab),
+        Cmd::PreviousTab => K::new(M::CTRL | M::SHIFT, Key::Tab),
+        _ => return None,
+    })
+}
+
+/// Shortcuts the text box already handles itself; the menu only shows them.
+fn text_box_handles(cmd: Cmd) -> bool {
+    matches!(cmd, Cmd::Undo | Cmd::Redo | Cmd::Cut | Cmd::Copy | Cmd::Paste | Cmd::SelectAll)
+}
+
+enum Item {
+    Do(String, Cmd, bool),
+    Text(String),
+    Sep,
+}
+
+impl App {
+    fn menu(&self) -> Vec<(&'static str, Vec<Item>)> {
+        use Item::*;
+        let s = self.sessions.get(self.active());
+        let ready = s.is_some_and(|s| s.phase == Phase::Ready);
+        let do_ = |l: &str, c: Cmd| Do(l.to_string(), c, true);
+        let mut window = vec![do_("Minimize", Cmd::Minimize), do_("Zoom", Cmd::Zoom), Sep, do_("Show Servers", Cmd::ShowServers)];
+        for (i, sv) in self.cfg.servers.iter().enumerate().take(9) {
+            window.push(Do(sv.name.clone(), Cmd::Server(i), true));
+        }
+        window.extend([Sep, Do("Select Next Tab".into(), Cmd::NextTab, ready), Do("Select Previous Tab".into(), Cmd::PreviousTab, ready)]);
+        let server_version = s.map(|s| s.server_version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| "Unavailable".into());
+        vec![
+            ("File", vec![
+                do_(if MAC { "Preferences..." } else { "Settings..." }, Cmd::Settings),
+                do_("Sign in to Another Server", Cmd::SignInToAnotherServer),
+                Sep,
+                do_(if MAC { "Quit" } else { "Exit" }, Cmd::Exit),
+            ]),
+            ("Edit", vec![
+                do_("Undo", Cmd::Undo),
+                do_("Redo", Cmd::Redo),
+                Sep,
+                do_("Cut", Cmd::Cut),
+                do_("Copy", Cmd::Copy),
+                do_("Paste", Cmd::Paste),
+                do_("Select All", Cmd::SelectAll),
+            ]),
+            ("View", vec![
+                Do("Reload".into(), Cmd::Reload, ready),
+                Do("Clear Cache and Reload".into(), Cmd::ClearCacheAndReload, ready),
+                do_("Toggle Full Screen", Cmd::Fullscreen),
+                Sep,
+                do_("Actual Size", Cmd::ActualSize),
+                do_("Zoom In", Cmd::ZoomIn),
+                do_("Zoom Out", Cmd::ZoomOut),
+                Sep,
+                Do("Clear Data for Current Server".into(), Cmd::ClearDataForServer, s.is_some()),
+                Do("Clear All Data".into(), Cmd::ClearAllData, !self.sessions.is_empty()),
+                Sep,
+                do_("Toggle Dark Mode", Cmd::ToggleDarkMode),
+            ]),
+            ("History", vec![
+                Do("Back".into(), Cmd::Back, s.is_some_and(|s| s.can_go_back())),
+                Do("Forward".into(), Cmd::Forward, s.is_some_and(|s| s.can_go_forward())),
+            ]),
+            ("Window", window),
+            ("Help", vec![
+                Text(format!("Desktop App Version {}", env!("CARGO_PKG_VERSION"))),
+                Text(format!("Server Version {server_version}")),
+                Sep,
+                do_("User guide", Cmd::UserGuide),
+                do_("Report a problem", Cmd::ReportProblem),
+            ]),
+        ]
+    }
+
+    /// The "⋮" button at the far left of the bar, as in the original, with the menus inside.
+    fn app_menu(&mut self, ui: &mut egui::Ui, fg: Color32) {
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 4, faded(fg, 0.1));
+        }
+        for dy in [-6.0, 0.0, 6.0] {
+            ui.painter().circle_filled(r.center() + Vec2::new(0.0, dy), 1.8, fg);
+        }
+        let resp = resp.on_hover_text("Menu").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mut chosen = None;
+        let menu = self.menu();
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.set_min_width(170.0);
+            for (title, items) in &menu {
+                ui.menu_button(*title, |ui| {
+                    ui.set_min_width(260.0);
+                    for item in items {
+                        match item {
+                            Item::Sep => {
+                                ui.separator();
+                            }
+                            Item::Text(t) => {
+                                ui.label(RichText::new(t).weak());
+                            }
+                            Item::Do(label, cmd, enabled) => {
+                                let mut b = egui::Button::new(label.as_str());
+                                if let Some(sc) = shortcut(*cmd) {
+                                    b = b.shortcut_text(ui.ctx().format_shortcut(&sc));
+                                }
+                                if ui.add_enabled(*enabled, b).clicked() {
+                                    chosen = Some(*cmd);
+                                    ui.close();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(cmd) = chosen {
+            self.run(ui.ctx(), cmd);
+        }
+    }
+
+    /// Keyboard shortcuts work without opening the menu.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let mut cmds = vec![
+            Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
+            Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
+        ];
+        cmds.extend((0..self.cfg.servers.len().min(9)).map(Cmd::Server));
+        for cmd in cmds {
+            debug_assert!(!text_box_handles(cmd));
+            if let Some(sc) = shortcut(cmd) {
+                if ctx.input_mut(|i| i.consume_shortcut(&sc)) {
+                    self.run(ctx, cmd);
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        let active = self.active();
+        let key = |k: Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        match cmd {
+            Cmd::Settings => self.settings_open = true,
+            Cmd::ShowServers => {
+                self.settings_open = true;
+                self.settings_tab = 1;
+            }
+            Cmd::SignInToAnotherServer => self.form = Some(ServerForm::default()),
+            Cmd::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Undo => self.pending_keys.push(key(Key::Z, egui::Modifiers::COMMAND)),
+            Cmd::Redo => self.pending_keys.push(key(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)),
+            Cmd::SelectAll => self.pending_keys.push(key(Key::A, egui::Modifiers::COMMAND)),
+            Cmd::Cut => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+            Cmd::Copy => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+            Cmd::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            Cmd::Reload | Cmd::ClearCacheAndReload => {
+                if let Some(s) = self.sessions.get_mut(active) {
+                    s.reload(cmd == Cmd::ClearCacheAndReload);
+                }
+            }
+            Cmd::Fullscreen => {
+                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+            }
+            Cmd::ActualSize => ctx.set_zoom_factor(1.0),
+            Cmd::ZoomIn => ctx.set_zoom_factor((ctx.zoom_factor() + 0.1).min(3.0)),
+            Cmd::ZoomOut => ctx.set_zoom_factor((ctx.zoom_factor() - 0.1).max(0.5)),
+            Cmd::ClearDataForServer | Cmd::ClearAllData => {
+                let which: Vec<usize> = if cmd == Cmd::ClearAllData { (0..self.sessions.len()).collect() } else { vec![active] };
+                for i in which {
+                    if let Some(s) = self.sessions.get_mut(i) {
+                        s.sign_out();
+                        s.images.clear();
+                        self.tokens.tokens.remove(&s.url);
+                    }
+                }
+                self.tokens.save();
+                self.toast("Signed out and cleared the saved data", false);
+            }
+            Cmd::ToggleDarkMode => {
+                self.cfg.dark_mode = !self.cfg.dark_mode;
+                self.cfg.save();
+                crate::theme::set(if self.cfg.dark_mode { crate::theme::onyx() } else { crate::theme::DENIM });
+                self.apply_theme(ctx);
+            }
+            Cmd::Back => {
+                if let Some(s) = self.sessions.get_mut(active) {
+                    s.go_back();
+                }
+            }
+            Cmd::Forward => {
+                if let Some(s) = self.sessions.get_mut(active) {
+                    s.go_forward();
+                }
+            }
+            Cmd::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Cmd::Zoom => {
+                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+            }
+            Cmd::Server(i) => {
+                if i < self.sessions.len() {
+                    self.cfg.last_active_server = i;
+                    self.cfg.save();
+                }
+            }
+            Cmd::NextTab | Cmd::PreviousTab => {
+                if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
+                    s.step_channel(if cmd == Cmd::NextTab { 1 } else { -1 });
+                }
+            }
+            Cmd::UserGuide => ctx.open_url(egui::OpenUrl::new_tab("https://docs.mattermost.com/guides/collaborate.html")),
+            Cmd::ReportProblem => {
+                let link = self.sessions.get(active).map(|s| s.report_link.clone()).filter(|l| !l.is_empty());
+                ctx.open_url(egui::OpenUrl::new_tab(link.unwrap_or_else(|| "https://mattermost.com/pl/report-a-bug".into())));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn menu_shortcuts_match_the_original() {
+        assert_eq!(shortcut(Cmd::Reload), Some(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::R)));
+        assert_eq!(shortcut(Cmd::Server(0)).map(|s| s.logical_key), Some(Key::Num1));
+        assert_eq!(shortcut(Cmd::Server(9)), None, "only servers 1-9 get a shortcut");
+        assert_eq!(shortcut(Cmd::UserGuide), None);
+        // the text box's own shortcuts are never taken from it
+        assert!(text_box_handles(Cmd::Copy) && !text_box_handles(Cmd::Reload));
     }
 }

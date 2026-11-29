@@ -268,16 +268,20 @@ pub fn install_fonts(ctx: &egui::Context) {
             (format!("/Library/Fonts/OpenSans-{face}.ttf"), 0),
         ]
     };
+    // Windows: Segoe UI, Segoe UI Semibold, Consolas and the colour Segoe UI Emoji
+    let win = |f: &str| (format!("{}\\Fonts\\{f}", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())), 0);
     let regular = first(&open_sans("Regular"))
         .or_else(|| fc("sans-serif"))
+        .or_else(|| first(&[win("segoeui.ttf")]))
         // macOS: Helvetica Neue, face 0 = Regular
         .or_else(|| first(&[p("/System/Library/Fonts/HelveticaNeue.ttc", 0)]));
     let bold_face = first(&open_sans("SemiBold"))
         .or_else(|| first(&open_sans("Bold")))
         .or_else(|| fc("sans-serif:bold"))
+        .or_else(|| first(&[win("seguisb.ttf"), win("segoeuib.ttf")]))
         // macOS: Helvetica Neue, face 1 = Bold
         .or_else(|| first(&[p("/System/Library/Fonts/HelveticaNeue.ttc", 1)]));
-    let mono = fc("monospace").or_else(|| first(&[p("/System/Library/Fonts/Menlo.ttc", 0), p("/System/Library/Fonts/SFNSMono.ttf", 0)]));
+    let mono = fc("monospace").or_else(|| first(&[win("consola.ttf"), p("/System/Library/Fonts/Menlo.ttc", 0), p("/System/Library/Fonts/SFNSMono.ttf", 0)]));
     // colour emoji: egui draws COLR/CBDT/sbix glyphs, so a colour font placed before its one-colour emoji font wins
     let emoji = first(&[
         p("/usr/share/fonts/noto/NotoColorEmoji.ttf", 0),
@@ -285,6 +289,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         p("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf", 0),
         p("/usr/share/fonts/TTF/Twemoji.ttf", 0),
         p("/System/Library/Fonts/Apple Color Emoji.ttc", 0),
+        win("seguiemj.ttf"),
     ])
     .or_else(|| {
         let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "emoji:color=true"]).output().ok()?;

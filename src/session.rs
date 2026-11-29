@@ -11,7 +11,8 @@ use std::time::Duration;
 pub enum Ev {
     LoggedIn(String, User),
     LoginFailed(String),
-    LoginOptions(Vec<(String, String)>, bool),
+    /// sign-in choices, whether email sign-in is on, server version, its "Report a problem" link
+    LoginOptions(Vec<(String, String)>, bool, String, String),
     Loaded { me: User, teams: Vec<Team>, channels: Vec<Channel>, members: Vec<Member>, prefs: Vec<Value> },
     Users(Vec<User>),
     Posts(String, Vec<Post>),
@@ -104,6 +105,11 @@ pub struct Session {
     pub pat: String,
     /// single sign-on buttons: (label, path)
     pub sso: Vec<(String, String)>,
+    pub server_version: String,
+    pub report_link: String,
+    /// channels visited before / after the current one (History > Back / Forward)
+    back: Vec<String>,
+    forward: Vec<String>,
     pub email_login: bool,
     sso_alive: Option<Arc<AtomicBool>>,
     requested_users: HashSet<String>,
@@ -152,6 +158,10 @@ impl Session {
             mfa: String::new(),
             pat: String::new(),
             sso: vec![],
+            server_version: String::new(),
+            report_link: String::new(),
+            back: vec![],
+            forward: vec![],
             email_login: true,
             sso_alive: None,
             requested_users: HashSet::new(),
@@ -159,7 +169,10 @@ impl Session {
             bus,
         };
         s.spawn(|api| match api.get::<Value>("config/client?format=old") {
-            Ok(c) => Ev::LoginOptions(crate::sso::providers(&c), c["EnableSignInWithEmail"].as_str() != Some("false")),
+            Ok(c) => {
+                let s = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+                Ev::LoginOptions(crate::sso::providers(&c), s("EnableSignInWithEmail") != "false", s("Version"), s("ReportAProblemLink"))
+            }
             Err(_) => Ev::Info(String::new()),
         });
         if token.is_some() {
@@ -361,6 +374,69 @@ impl Session {
     }
 
     pub fn open_channel(&mut self, id: &str) {
+        if let Some(prev) = self.channel.clone().filter(|c| c != id) {
+            self.back.push(prev);
+            self.forward.clear();
+        }
+        self.show_channel(id);
+    }
+
+    /// History > Back: the channel before this one.
+    pub fn go_back(&mut self) {
+        if let Some(id) = self.back.pop() {
+            if let Some(cur) = self.channel.clone() {
+                self.forward.push(cur);
+            }
+            self.show_channel(&id);
+        }
+    }
+
+    /// History > Forward.
+    pub fn go_forward(&mut self) {
+        if let Some(id) = self.forward.pop() {
+            if let Some(cur) = self.channel.clone() {
+                self.back.push(cur);
+            }
+            self.show_channel(&id);
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// Next/previous channel in the sidebar's order (Window > Select Next / Previous Tab).
+    pub fn step_channel(&mut self, delta: isize) {
+        let team = self.team.clone().unwrap_or_default();
+        let mut ids: Vec<(String, String)> = self
+            .channels
+            .iter()
+            .filter(|c| (c.kind == "O" || c.kind == "P") && c.team_id == team)
+            .map(|c| (self.channel_title(c).to_lowercase(), c.id.clone()))
+            .collect();
+        ids.sort();
+        let Some(at) = ids.iter().position(|(_, id)| Some(id) == self.channel.as_ref()) else { return };
+        let next = (at as isize + delta).rem_euclid(ids.len() as isize) as usize;
+        let id = ids[next].1.clone();
+        self.open_channel(&id);
+    }
+
+    /// View > Reload / Clear Cache and Reload: fetch everything again.
+    pub fn reload(&mut self, clear_cache: bool) {
+        if clear_cache {
+            self.images.clear();
+            self.posts.clear();
+        }
+        if self.phase == Phase::Ready {
+            self.load();
+        }
+    }
+
+    fn show_channel(&mut self, id: &str) {
         self.channel = Some(id.to_string());
         if let Some(team) = &self.team {
             crate::config::LastOpen::remember(&self.url, team, id);
@@ -642,7 +718,9 @@ impl Session {
                 // empty = cancelled by the user
                 self.error = Some(e).filter(|e| !e.is_empty());
             }
-            Ev::LoginOptions(sso, email) => {
+            Ev::LoginOptions(sso, email, version, report) => {
+                self.server_version = version;
+                self.report_link = report;
                 self.sso = sso;
                 self.email_login = email;
             }

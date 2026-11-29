@@ -26,6 +26,11 @@ jobs:
           done
           exit 1
       - run: cargo test --locked -- --include-ignored
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chattercraft-linux-x86_64
+          path: target/release/chattercraft
 
   macos:
     runs-on: macos-latest
@@ -36,3 +41,22 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked
       - run: sh build-macos.sh
+      - run: cd target && ditto -c -k --keepParent Chattercraft.app Chattercraft-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chattercraft-macos-arm64
+          path: target/Chattercraft-macos.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chattercraft-windows-x86_64
+          path: target/release/chattercraft.exe

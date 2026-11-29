@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const CALLBACK: &str = "mmauth://callback";
 
+#[cfg(unix)]
 fn socket_path() -> PathBuf {
     dirs::runtime_dir().unwrap_or_else(crate::config::dir).join("chattercraft-sso.sock")
 }
@@ -51,17 +52,54 @@ pub fn token_from_callback(link: &str) -> Option<String> {
 
 /// Second copy of the app, started by the browser with the callback link: hand it over and quit.
 pub fn forward(link: &str) -> Result<(), String> {
+    let mut s = connect().map_err(|_| "No sign-in is waiting. Start it from the app's sign-in screen.".to_string())?;
+    s.write_all(link.as_bytes()).map_err(|e| e.to_string())
+}
+
+// The waiting sign-in listens on a private socket (Linux, macOS) or, on Windows, on a port of
+// 127.0.0.1 noted in the settings folder.
+// shortcut: any local program could hand the waiting sign-in a link; add a one-time state value
+// to redirect_to if that ever matters.
+#[cfg(unix)]
+type Listener = std::os::unix::net::UnixListener;
+#[cfg(windows)]
+type Listener = std::net::TcpListener;
+
+#[cfg(unix)]
+fn bind() -> std::io::Result<Listener> {
+    let _ = std::fs::remove_file(socket_path());
+    Listener::bind(socket_path())
+}
+
+#[cfg(windows)]
+fn port_path() -> PathBuf {
+    crate::config::dir().join("sso-port")
+}
+
+#[cfg(windows)]
+fn bind() -> std::io::Result<Listener> {
+    let l = Listener::bind("127.0.0.1:0")?;
+    std::fs::create_dir_all(crate::config::dir())?;
+    std::fs::write(port_path(), l.local_addr()?.port().to_string())?;
+    Ok(l)
+}
+
+#[cfg(unix)]
+fn connect() -> std::io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(socket_path())
+}
+
+#[cfg(windows)]
+fn connect() -> std::io::Result<std::net::TcpStream> {
+    let port: u16 = std::fs::read_to_string(port_path())?.trim().parse().map_err(std::io::Error::other)?;
+    std::net::TcpStream::connect(("127.0.0.1", port))
+}
+
+fn unbind() {
     #[cfg(unix)]
-    {
-        let mut s = std::os::unix::net::UnixStream::connect(socket_path())
-            .map_err(|_| "No sign-in is waiting. Start it from the app's sign-in screen.".to_string())?;
-        s.write_all(link.as_bytes()).map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = link;
-        Err("Browser sign-in isn't available on this system yet.".into())
-    }
+    let _ = std::fs::remove_file(socket_path());
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(port_path());
 }
 
 /// Makes the OS open `mmauth://` links with this program (Linux desktop entry + xdg-mime).
@@ -85,6 +123,23 @@ fn register_handler() -> Result<(), String> {
             .status()
             .map_err(|e| format!("xdg-mime: {e}"))?;
     }
+    // Windows: a per-user URL protocol, HKCU\Software\Classes\mmauth, opening this program
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let key = r"HKCU\Software\Classes\mmauth";
+        let command = format!("\"{}\" \"%1\"", exe.display());
+        for args in [
+            vec!["add", key, "/ve", "/d", "URL:Mattermost sign-in", "/f"],
+            vec!["add", key, "/v", "URL Protocol", "/d", "", "/f"],
+            vec!["add", &format!(r"{key}\shell\open\command"), "/ve", "/d", &command, "/f"],
+        ] {
+            let ok = std::process::Command::new("reg").args(&args).status().map_err(|e| format!("reg: {e}"))?.success();
+            if !ok {
+                return Err("Could not register the sign-in link with Windows.".into());
+            }
+        }
+    }
     // macOS registers `mmauth://` from the app bundle's Info.plist (build-macos.sh writes it);
     // the link then arrives as an Apple event (macos.rs), so only the bundle can receive it.
     #[cfg(target_os = "macos")]
@@ -101,7 +156,8 @@ fn open_browser(url: &str) -> Result<(), String> {
     let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
-        ("cmd", vec!["/C", "start", "", url])
+        // not `cmd /C start`: cmd would split the address at its `&`
+        ("rundll32", vec!["url.dll,FileProtocolHandler", url])
     } else {
         ("xdg-open", vec![url])
     };
@@ -110,43 +166,33 @@ fn open_browser(url: &str) -> Result<(), String> {
 
 /// Opens the browser and waits (up to 10 minutes, or until `alive` turns false) for the callback.
 pub fn run(base: &str, path: &str, alive: Arc<AtomicBool>) -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        let sock = socket_path();
-        let _ = std::fs::remove_file(&sock);
-        let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|e| e.to_string())?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        register_handler()?;
-        open_browser(&start_url(base, path))?;
-        let deadline = Instant::now() + Duration::from_secs(600);
-        let result = loop {
-            if !alive.load(Ordering::Relaxed) {
-                break Err(String::new());
-            }
-            if Instant::now() > deadline {
-                break Err("Sign-in timed out. Try again.".into());
-            }
-            match listener.accept() {
-                Ok((s, _)) => {
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut link = String::new();
-                    let _ = s.take(8192).read_to_string(&mut link);
-                    if let Some(t) = token_from_callback(link.trim()) {
-                        break Ok(t);
-                    }
+    let listener = bind().map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    register_handler()?;
+    open_browser(&start_url(base, path))?;
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let result = loop {
+        if !alive.load(Ordering::Relaxed) {
+            break Err(String::new());
+        }
+        if Instant::now() > deadline {
+            break Err("Sign-in timed out. Try again.".into());
+        }
+        match listener.accept() {
+            Ok((s, _)) => {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut link = String::new();
+                let _ = s.take(8192).read_to_string(&mut link);
+                if let Some(t) = token_from_callback(link.trim()) {
+                    break Ok(t);
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(250)),
             }
-        };
-        let _ = std::fs::remove_file(&sock);
-        result
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (base, path, alive);
-        Err("Browser sign-in isn't available on this system yet.".into())
-    }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+    unbind();
+    result
 }
 
 #[cfg(test)]
