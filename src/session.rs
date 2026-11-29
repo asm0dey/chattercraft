@@ -117,6 +117,8 @@ pub struct Session {
     pub leaving: Option<String>,
     /// "Add Members": (channel id, username typed so far)
     pub adding_member: Option<(String, String)>,
+    /// Remind > Custom: (post id, date "YYYY-MM-DD", time "HH:MM")
+    pub custom_reminder: Option<(String, String, String)>,
     forward: Vec<String>,
     pub email_login: bool,
     sso_alive: Option<Arc<AtomicBool>>,
@@ -173,6 +175,7 @@ impl Session {
             tab: 0,
             leaving: None,
             adding_member: None,
+            custom_reminder: None,
             forward: vec![],
             email_login: true,
             sso_alive: None,
@@ -720,6 +723,15 @@ impl Session {
     }
 
     /// "Mark as Unread": the channel reads as unread from this message on.
+    /// Remind: the server reminds you of the message at `at` (Unix seconds).
+    pub fn set_reminder(&mut self, post: &str, at: i64) {
+        let (me, id) = (self.me.id.clone(), post.to_string());
+        let when = chrono::DateTime::from_timestamp(at, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format(if self.clock_24h() { "%a, %H:%M" } else { "%a, %-I:%M %p" }).to_string())
+            .unwrap_or_default();
+        self.spawn(move |api| api.set_reminder(&me, &id, at).map(|_| Ev::Info(format!("Reminder set for {when}"))).unwrap_or_else(err_ev));
+    }
+
     pub fn mark_unread(&mut self, post: &str) {
         let Some(cid) = self.find_post(post).map(|p| p.channel_id.clone()) else { return };
         let path = format!("users/{}/posts/{post}/set_unread", self.me.id);

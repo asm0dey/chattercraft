@@ -43,6 +43,8 @@ enum Action {
     Hover(String),
     LoadImage(String),
     Chan(String, ChanOp),
+    Remind(String, i64),
+    RemindCustom(String),
     Unpin,
     Edit(String),
     Delete(String),
@@ -1077,6 +1079,11 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
             Action::React(post, emoji) => s.toggle_reaction(&post, &emoji),
             Action::Hover(id) => s.hovered = Some(id),
             Action::LoadImage(key) => s.load_image(&key),
+            Action::Remind(id, at) => s.set_reminder(&id, at),
+            Action::RemindCustom(id) => {
+                let (d, t) = tomorrow_9();
+                s.custom_reminder = Some((id, d.format("%Y-%m-%d").to_string(), t));
+            }
             Action::Chan(id, op) => match op {
                 ChanOp::NewTab => s.open_in_new_tab(&id),
                 ChanOp::MarkUnread => s.mark_channel_unread(&id),
@@ -1730,6 +1737,18 @@ fn action_bar(ui: &mut egui::Ui, s: &Session, p: &Post, rect: egui::Rect, key: &
                             items.push(("Delete", "Delete", Key::Delete, Action::Delete(p.id.clone()), false));
                         }
                         for (label, short, key, action, sep_after) in items {
+                            if label == "Mark as Unread" {
+                                // after Mark as Unread comes Remind, as in the original
+                                let hit = ui.add(egui::Button::new(label).shortcut_text(short).frame(false).min_size(Vec2::new(270.0, 30.0))).clicked()
+                                    || ui.input(|i| i.key_pressed(key) && i.modifiers.is_none());
+                                if hit {
+                                    actions.push(action);
+                                    ui.close();
+                                    break;
+                                }
+                                remind_menu(ui, s, &p.id, actions);
+                                continue;
+                            }
                             let text = if label == "Delete" { RichText::new(label).color(th().error) } else { RichText::new(label) };
                             let hit = ui.add(egui::Button::new(text).shortcut_text(short).frame(false).min_size(Vec2::new(270.0, 30.0))).clicked()
                                 || ui.input(|i| i.key_pressed(key) && i.modifiers.is_none());
@@ -1926,6 +1945,38 @@ fn post_dialogs(ctx: &egui::Context, s: &mut Session) {
             s.adding_member = None;
         } else {
             s.adding_member = Some((cid, name));
+        }
+    }
+    if let Some((post, mut date, mut time)) = s.custom_reminder.clone() {
+        let (mut set, mut cancel) = (false, false);
+        let at = local_time(&date, &time);
+        egui::Modal::new(Id::unique("custom_reminder")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Set a reminder");
+            ui.horizontal(|ui| {
+                ui.label("Date");
+                ui.add(egui::TextEdit::singleline(&mut date).hint_text("YYYY-MM-DD").desired_width(120.0));
+                ui.label("Time");
+                ui.add(egui::TextEdit::singleline(&mut time).hint_text("HH:MM").desired_width(70.0));
+            });
+            let ok = at.is_some_and(|t| t > chrono::Utc::now().timestamp());
+            if !ok {
+                ui.colored_label(th().error, "Pick a date and time in the future (e.g. 2026-12-01 and 09:30).");
+            }
+            ui.horizontal(|ui| {
+                set = ui.add_enabled(ok, egui::Button::new(RichText::new("Set reminder").color(Color32::WHITE)).fill(th().button_bg)).clicked();
+                cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        });
+        if set {
+            if let Some(at) = at {
+                s.set_reminder(&post, at);
+            }
+            s.custom_reminder = None;
+        } else if cancel {
+            s.custom_reminder = None;
+        } else {
+            s.custom_reminder = Some((post, date, time));
         }
     }
     if s.deleting.is_some() {
@@ -2528,5 +2579,61 @@ mod menu_tests {
         assert_eq!(shortcut(Cmd::UserGuide), None);
         // the text box's own shortcuts are never taken from it
         assert!(text_box_handles(Cmd::Copy) && !text_box_handles(Cmd::Reload));
+    }
+}
+
+/// Tomorrow at 09:00, local time: the date and "09:00".
+fn tomorrow_9() -> (chrono::NaiveDate, String) {
+    let day = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+    (day, "09:00".into())
+}
+
+/// A local date and time ("2026-12-01", "09:30") as Unix seconds.
+fn local_time(date: &str, time: &str) -> Option<i64> {
+    use chrono::TimeZone;
+    let t = chrono::NaiveDateTime::parse_from_str(&format!("{} {}", date.trim(), time.trim()), "%Y-%m-%d %H:%M").ok()?;
+    chrono::Local.from_local_datetime(&t).earliest().map(|t| t.timestamp())
+}
+
+/// Remind > 30 mins, 1 hour, 2 hours, Tomorrow (09:00), Custom.
+fn remind_menu(ui: &mut egui::Ui, s: &Session, post: &str, actions: &mut Vec<Action>) {
+    ui.menu_button(RichText::new("Remind"), |ui| {
+        ui.set_min_width(240.0);
+        ui.label(RichText::new("Set a reminder for:").family(crate::markdown::bold()));
+        let now = chrono::Utc::now().timestamp();
+        for (label, mins) in [("30 mins", 30), ("1 hour", 60), ("2 hours", 120)] {
+            if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(230.0, 30.0))).clicked() {
+                actions.push(Action::Remind(post.to_string(), now + mins * 60));
+                ui.close();
+            }
+        }
+        let (day, nine) = tomorrow_9();
+        let shown = day.format("%a, ").to_string() + if s.clock_24h() { "09:00" } else { "9:00 AM" };
+        if ui.add(egui::Button::new("Tomorrow").shortcut_text(shown).frame(false).min_size(Vec2::new(230.0, 30.0))).clicked() {
+            if let Some(at) = local_time(&day.format("%Y-%m-%d").to_string(), &nine) {
+                actions.push(Action::Remind(post.to_string(), at));
+            }
+            ui.close();
+        }
+        if ui.add(egui::Button::new("Custom").frame(false).min_size(Vec2::new(230.0, 30.0))).clicked() {
+            actions.push(Action::RemindCustom(post.to_string()));
+            ui.close();
+        }
+    });
+}
+
+#[cfg(test)]
+mod remind_tests {
+    use super::*;
+
+    #[test]
+    fn reminder_times() {
+        let (day, nine) = tomorrow_9();
+        assert_eq!(nine, "09:00");
+        assert_eq!(day, chrono::Local::now().date_naive() + chrono::Duration::days(1));
+        let at = local_time(&day.format("%Y-%m-%d").to_string(), &nine).unwrap();
+        assert!(at > chrono::Utc::now().timestamp());
+        assert_eq!(local_time("2026-13-40", "09:00"), None);
+        assert_eq!(local_time("2026-12-01", "9am"), None);
     }
 }

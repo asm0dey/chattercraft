@@ -322,6 +322,10 @@ impl Api {
     pub fn send_json(&self, method: reqwest::Method, path: &str, body: &Value) -> R<Value> {
         self.send(self.req(method, path).json(body))
     }
+    /// Post reminder: the server's system bot reminds `me` of the post at `at` (Unix seconds).
+    pub fn set_reminder(&self, me: &str, post: &str, at: i64) -> R<Value> {
+        self.post(&format!("users/{me}/posts/{post}/reminder"), &json!({"target_time": at}))
+    }
     pub fn delete(&self, path: &str) -> R<Value> {
         self.send(self.req(reqwest::Method::DELETE, path))
     }
@@ -619,6 +623,7 @@ mod tests {
         let mine = api.create_post(&ts.id, "typo", "").unwrap();
         assert_eq!(api.edit_post(&mine.id, "fixed").unwrap().message, "fixed");
         api.delete_post(&mine.id).unwrap();
+        api.set_reminder(&me.id, &root.id, chrono::Utc::now().timestamp() + 1800).expect("reminder");
         assert_eq!(api.direct_channel(&me.id, &bob.id).unwrap().kind, "D");
         assert!(api.posts(&ts.id).unwrap().iter().any(|p| p.id == root.id && p.reply_count >= 1));
     }
