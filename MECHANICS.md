@@ -72,9 +72,9 @@ rip-relative scan of the code segment for references to the badge strings.
 | 0x646c350 | body: (s app URI, a{sv} properties) — dict type `{sv}` @0x205a3a4 |
 The count passed in is Mattermost's Linux badge number: mentions + (any session expired ? 1 : 0)
 (index.js @1605503, `app.setBadgeCount`).
-Rebuild: `src/badge.rs` sends the same signal with `application://native-chat.desktop`
+Rebuild: `src/badge.rs` sends the same signal with `application://chattercraft.desktop`
 (checked with dbus-monitor: `count` int64, `count-visible` boolean). Docks only show it when a
-`native-chat.desktop` launcher is installed (not installed by this build).
+`chattercraft.desktop` launcher is installed (not installed by this build).
 
 Neighbouring code (same file region) is Electron's power monitor (`org.freedesktop.login1`
 Inhibit "sleep"/"shutdown", 0x646b449–0x646b9af) and libnotify loading (0x646cdb8–0x646d035,

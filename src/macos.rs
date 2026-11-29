@@ -13,7 +13,7 @@ const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "NativeChatUrlHandler"]
+    #[name = "ChattercraftUrlHandler"]
     struct UrlHandler;
 
     impl UrlHandler {

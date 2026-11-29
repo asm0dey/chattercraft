@@ -1,23 +1,23 @@
 #!/bin/sh
-# Builds "Native Chat.app" on a Mac. Needs Rust (https://rustup.rs) and the Xcode command line
+# Builds "Chattercraft.app" on a Mac. Needs Rust (https://rustup.rs) and the Xcode command line
 # tools (xcode-select --install). Run from this folder:  sh build-macos.sh
 # The bundle registers the mmauth:// link that browser (single sign-on) sign-in returns to.
 set -eu
 cd "$(dirname "$0")"
 cargo build --release
-APP="target/Native Chat.app"
+APP="target/Chattercraft.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/native-chat "$APP/Contents/MacOS/native-chat"
+cp target/release/chattercraft "$APP/Contents/MacOS/chattercraft"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Native Chat</string>
-  <key>CFBundleDisplayName</key><string>Native Chat</string>
-  <key>CFBundleIdentifier</key><string>app.nativechat.desktop</string>
-  <key>CFBundleExecutable</key><string>native-chat</string>
+  <key>CFBundleName</key><string>Chattercraft</string>
+  <key>CFBundleDisplayName</key><string>Chattercraft</string>
+  <key>CFBundleIdentifier</key><string>app.chattercraft.desktop</string>
+  <key>CFBundleExecutable</key><string>chattercraft</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>

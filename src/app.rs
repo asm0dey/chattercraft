@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const APP_NAME: &str = "Native Chat";
+pub const APP_NAME: &str = "Chattercraft";
 
 use crate::theme::th;
 const WARN: Color32 = Color32::from_rgb(0xcc, 0x8f, 0x00);

@@ -215,7 +215,7 @@ pub struct Api {
 fn client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(concat!("native-chat/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("chattercraft/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("http client")
 }

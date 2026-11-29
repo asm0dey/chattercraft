@@ -74,7 +74,14 @@ impl Default for Config {
 }
 
 pub fn dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("native-chat")
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("chattercraft");
+    // settings, sign-ins and last channels from before the rename (it was "native-chat") come along once
+    let old = base.join("native-chat");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    dir
 }
 
 /// Where the original desktop app keeps its settings, so first start can bring the servers over.

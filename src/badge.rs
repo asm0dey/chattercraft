@@ -6,10 +6,10 @@
 use std::sync::mpsc::{Sender, channel};
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const DESKTOP_FILE: &str = "native-chat.desktop";
+pub const DESKTOP_FILE: &str = "chattercraft.desktop";
 /// The macOS app bundle's identifier (Info.plist written by build-macos.sh).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub const MAC_BUNDLE_ID: &str = "app.nativechat.desktop";
+pub const MAC_BUNDLE_ID: &str = "app.chattercraft.desktop";
 
 pub struct Badge {
     tx: Option<Sender<i64>>,

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub const CALLBACK: &str = "mmauth://callback";
 
 fn socket_path() -> PathBuf {
-    dirs::runtime_dir().unwrap_or_else(crate::config::dir).join("native-chat-sso.sock")
+    dirs::runtime_dir().unwrap_or_else(crate::config::dir).join("chattercraft-sso.sock")
 }
 
 /// Sign-in choices the server offers, from `/api/v4/config/client?format=old`: (button label, path).
@@ -72,11 +72,13 @@ fn register_handler() -> Result<(), String> {
         let apps = dirs::data_dir().ok_or("no data folder")?.join("applications");
         std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=false\nCategories=Network;InstantMessaging;\nMimeType=x-scheme-handler/mmauth;\nStartupWMClass=native-chat\n",
+            "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=false\nCategories=Network;InstantMessaging;\nMimeType=x-scheme-handler/mmauth;\nStartupWMClass=chattercraft\n",
             crate::app::APP_NAME,
             exe.display()
         );
         std::fs::write(apps.join(crate::badge::DESKTOP_FILE), entry).map_err(|e| e.to_string())?;
+        // the menu entry from before the rename (it was "native-chat")
+        let _ = std::fs::remove_file(apps.join("native-chat.desktop"));
         let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
         std::process::Command::new("xdg-mime")
             .args(["default", crate::badge::DESKTOP_FILE, "x-scheme-handler/mmauth"])
@@ -89,7 +91,7 @@ fn register_handler() -> Result<(), String> {
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         if !exe.to_string_lossy().contains(".app/Contents/MacOS/") {
-            return Err("To sign in through your browser on macOS, open Native Chat.app (made by build-macos.sh), or use a personal access token.".into());
+            return Err("To sign in through your browser on macOS, open Chattercraft.app (made by build-macos.sh), or use a personal access token.".into());
         }
     }
     Ok(())

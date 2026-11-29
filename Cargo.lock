@@ -676,6 +676,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "chattercraft"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "dirs",
+ "eframe",
+ "egui_extras",
+ "image",
+ "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "pulldown-cmark",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tungstenite",
+ "url",
+ "winit",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2398,30 +2422,6 @@ dependencies = [
  "indexmap",
  "rustc-hash 1.1.0",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "native-chat"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "dirs",
- "eframe",
- "egui_extras",
- "image",
- "notify-rust",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "pulldown-cmark",
- "reqwest",
- "serde",
- "serde_json",
- "tungstenite",
- "url",
- "winit",
- "zbus 5.19.0",
 ]
 
 [[package]]

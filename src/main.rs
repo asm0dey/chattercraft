@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app::APP_NAME)
-        .with_app_id("native-chat")
+        .with_app_id("chattercraft")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([640.0, 420.0]);
     if screenshot.is_some() {
