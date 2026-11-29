@@ -19,8 +19,9 @@ The program is `target\release\chattercraft.exe`. Signing in through single sign
 the browser's return link for your user the first time you use it.
 
 ## Downloads
-Every push builds the app for all three systems; open the latest run under the repo's
-Actions tab and download it from "Artifacts".
+The repo's Releases page has "Latest build", updated each time a change lands on `main` and
+passes on all three systems, and a release for each version tag (`git tag v0.1.0 && git push
+--tags`). Each has the Linux, macOS (Apple Silicon) and Windows builds.
 
 All need Rust from https://rustup.rs (macOS also the Xcode command line tools:
 `xcode-select --install`). Settings live in `~/.config/chattercraft` (Linux) or

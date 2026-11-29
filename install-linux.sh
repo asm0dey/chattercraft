@@ -1,14 +1,21 @@
 #!/bin/sh
 # Builds Chattercraft and installs it for this user on Linux: the program in ~/.local/bin and a
 # menu entry that also receives the mmauth:// link of browser (single sign-on) sign-in and
-# carries the unread badge. Needs Rust (https://rustup.rs). Run from this folder:  sh install-linux.sh
+# carries the unread badge. From a downloaded release, or from the source (needs Rust,
+# https://rustup.rs). Run from this folder:  sh install-linux.sh
 set -eu
 cd "$(dirname "$0")"
-cargo build --release
+# a downloaded release carries the program next to this script; otherwise build it
+if [ -x ./chattercraft ]; then
+  PROGRAM=./chattercraft
+else
+  cargo build --release
+  PROGRAM=target/release/chattercraft
+fi
 BIN="$HOME/.local/bin"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$BIN" "$APPS"
-install -m 755 target/release/chattercraft "$BIN/chattercraft"
+install -m 755 "$PROGRAM" "$BIN/chattercraft"
 for size in 16 32 48 64 128 256 512; do
   ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/${size}x${size}/apps"
   mkdir -p "$ICONS"

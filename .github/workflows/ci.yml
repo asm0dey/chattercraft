@@ -2,7 +2,14 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+
+# one publish at a time; a newer push to main replaces an older one still running
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   linux:
@@ -60,3 +67,43 @@ jobs:
         with:
           name: chattercraft-windows-x86_64
           path: target/release/chattercraft.exe
+
+  # After all three pass: main updates the "Latest build" pre-release, a v* tag makes a release.
+  publish:
+    needs: [linux, macos, windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Package
+        run: |
+          mkdir -p dist pkg/chattercraft/assets
+          cp built/chattercraft-linux-x86_64/chattercraft pkg/chattercraft/
+          chmod +x pkg/chattercraft/chattercraft
+          cp install-linux.sh README.md pkg/chattercraft/
+          cp assets/icon-*.png pkg/chattercraft/assets/
+          tar -C pkg -czf dist/chattercraft-linux-x86_64.tar.gz chattercraft
+          cp built/chattercraft-macos-arm64/Chattercraft-macos.zip dist/chattercraft-macos-arm64.zip
+          (cd built/chattercraft-windows-x86_64 && zip -q ../../dist/chattercraft-windows-x86_64.zip chattercraft.exe)
+          ls -la dist
+      - name: Latest build (main)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "Latest build" \
+            --notes "Built from ${GITHUB_SHA::7} on main after the Linux, macOS and Windows checks passed. Replaced on every merge.
+
+          - Linux: unpack, then \`sh install-linux.sh\` (menu entry, icon, sign-in link).
+          - macOS (Apple Silicon): unzip and drag Chattercraft.app to Applications. It isn't notarized, so the first time right-click it and choose Open.
+          - Windows: unzip and run chattercraft.exe."
+      - name: Release (v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Chattercraft $GITHUB_REF_NAME" --generate-notes
