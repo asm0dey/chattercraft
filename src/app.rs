@@ -1988,3 +1988,52 @@ fn last_online(ms: i64) -> String {
         _ => format!("Last online {} days ago", mins / 1440),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_online_wording() {
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(last_online(now - 30_000), "Last online just now");
+        assert_eq!(last_online(now - 5 * 60_000), "Last online 5 min. ago");
+        assert_eq!(last_online(now - 23 * 3_600_000), "Last online 23 hr. ago");
+        assert_eq!(last_online(now - 30 * 3_600_000), "Last online yesterday");
+        assert_eq!(last_online(now - 5 * 86_400_000), "Last online 5 days ago");
+    }
+
+    #[test]
+    fn join_leave_messages() {
+        assert!(is_join_leave("system_join_channel"));
+        assert!(is_join_leave("system_add_to_team"));
+        assert!(!is_join_leave("system_header_change"));
+        assert!(!is_join_leave(""));
+    }
+
+    #[test]
+    fn toolbar_wraps_the_selection_or_starts_the_line() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let id = Id::unique("toolbar-test");
+        let select = |a: usize, b: usize| {
+            let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            st.store(&ctx, id);
+        };
+        let mut text = String::from("make это bold");
+        select(5, 8);
+        wrap_selection(&ctx, id, &mut text, "**", "**");
+        assert_eq!(text, "make **это** bold");
+        let mut text = String::from("one\nsecond line");
+        select(6, 6);
+        wrap_selection(&ctx, id, &mut text, "\n> ", "");
+        assert_eq!(text, "one\n> second line");
+    }
+
+    #[test]
+    fn initials_of_names() {
+        assert_eq!(initials("Design Studio"), "DS");
+        assert_eq!(initials("bob"), "BO");
+    }
+}

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    services:
+      # a throwaway Mattermost server for the test that talks to a real one
+      mattermost:
+        image: mattermost/mattermost-preview
+        ports:
+          - 8065:8065
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - name: Wait for the Mattermost server
+        run: |
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:8065/api/v4/system/ping && exit 0
+            sleep 5
+          done
+          exit 1
+      - run: cargo test --locked -- --include-ignored
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: sh build-macos.sh

@@ -209,3 +209,35 @@ impl LastOpen {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The original desktop app's config.json (version 4) reads as is and keeps its other keys.
+    #[test]
+    fn reads_the_original_config_and_keeps_unknown_keys() {
+        let text = r#"{"version":4,"servers":[{"name":"B","url":"https://b.example","order":1,"isPredefined":false},
+            {"name":"A","url":"https://a.example","order":0}],"showTrayIcon":true,"darkMode":true,
+            "lastActiveServer":7,"viewLimit":1,"spellCheckerLocales":["en"],"futureKey":{"x":1}}"#;
+        let mut c: Config = serde_json::from_str(text).unwrap();
+        c.normalize();
+        assert_eq!(c.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert!(c.dark_mode);
+        assert_eq!(c.last_active_server, 0, "out of range falls back to the first server");
+        assert_eq!(c.view_limit, 2, "at least the number of servers");
+        let back: serde_json::Value = serde_json::to_value(&c).unwrap();
+        assert_eq!(back["futureKey"]["x"], 1);
+        assert_eq!(back["showTrayIcon"], true);
+    }
+
+    #[test]
+    fn defaults_match_the_original() {
+        let c = Config::default();
+        assert_eq!(c.version, 4);
+        assert!(c.show_unread_badge);
+        assert!(!c.dark_mode);
+        assert_eq!(c.view_limit, 15);
+        assert_eq!(c.extra["trayIconTheme"], "use_system");
+    }
+}

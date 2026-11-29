@@ -15,3 +15,10 @@ Both need Rust from https://rustup.rs (macOS also the Xcode command line tools:
 `xcode-select --install`). Settings live in `~/.config/chattercraft` (Linux) or
 `~/Library/Application Support/chattercraft` (macOS); servers set up in the original desktop
 app are brought over on first start.
+
+## Tests
+    cargo test
+runs the checks that need nothing else. One more test talks to a real Mattermost server and
+sets it up with sample users and messages: start one with
+`docker run -p 8065:8065 mattermost/mattermost-preview`, then run
+`cargo test -- --include-ignored`. GitHub runs both on every push (Linux and macOS).

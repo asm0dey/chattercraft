@@ -922,3 +922,147 @@ fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Post;
+
+    /// A signed-in session with two channels and a DM, talking to nowhere (background calls
+    /// fail quietly; their results are dropped).
+    fn session() -> Session {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(1, "http://127.0.0.1:9", None, Bus { tx, ctx: egui::Context::default() });
+        s.me = User { id: "me".into(), username: "me".into(), ..Default::default() };
+        s.phase = Phase::Ready;
+        s.team = Some("t1".into());
+        let ch = |id: &str, kind: &str, name: &str| -> Channel {
+            serde_json::from_value(json!({"id": id, "team_id": if kind == "D" { "" } else { "t1" }, "type": kind, "name": name, "display_name": id, "total_msg_count": 5})).unwrap()
+        };
+        s.channels = vec![ch("general", "O", "general"), ch("random", "O", "random"), ch("dm", "D", "me__bob")];
+        for c in &s.channels {
+            s.members.insert(c.id.clone(), Member { channel_id: c.id.clone(), msg_count: 5, mention_count: 0, last_viewed_at: 0 });
+        }
+        s.channel = Some("general".into());
+        s
+    }
+
+    fn post(id: &str, channel: &str, user: &str, root: &str, text: &str) -> Value {
+        json!({"id": id, "channel_id": channel, "user_id": user, "root_id": root, "message": text, "create_at": 1})
+    }
+
+    fn posted(p: Value, kind: &str, mentions: &[&str], sender: &str) -> Ev {
+        Ev::Ws(json!({"event": "posted", "data": {
+            "post": p.to_string(), "channel_type": kind, "sender_name": format!("@{sender}"),
+            "channel_display_name": "Random", "mentions": serde_json::to_string(mentions).unwrap()}}))
+    }
+
+    #[test]
+    fn mention_elsewhere_counts_and_notifies() {
+        let mut s = session();
+        let note = s.apply(posted(post("p1", "random", "bob", "", "hi @me"), "O", &["me"], "bob"), true);
+        assert_eq!(note, Some(("Random".into(), "@bob: hi @me".into())));
+        let random = s.channels.iter().find(|c| c.id == "random").unwrap();
+        assert!(s.unread(random));
+        assert_eq!(s.mentions(random), 1);
+        assert_eq!(s.total_mentions(), 1);
+    }
+
+    #[test]
+    fn plain_message_elsewhere_is_unread_without_notification() {
+        let mut s = session();
+        assert_eq!(s.apply(posted(post("p1", "random", "bob", "", "hello"), "O", &[], "bob"), true), None);
+        let random = s.channels.iter().find(|c| c.id == "random").unwrap();
+        assert!(s.unread(random));
+        assert_eq!(s.mentions(random), 0);
+    }
+
+    #[test]
+    fn message_in_the_open_channel_is_read_at_once() {
+        let mut s = session();
+        assert_eq!(s.apply(posted(post("p1", "general", "bob", "", "hi @me"), "O", &["me"], "bob"), true), None);
+        let general = s.channels.iter().find(|c| c.id == "general").unwrap();
+        assert!(!s.unread(general));
+        assert_eq!(s.posts["general"].len(), 1);
+    }
+
+    #[test]
+    fn open_channel_in_a_window_without_focus_still_notifies() {
+        let mut s = session();
+        assert!(s.apply(posted(post("p1", "general", "bob", "", "hi @me"), "O", &["me"], "bob"), false).is_some());
+    }
+
+    #[test]
+    fn own_messages_never_notify_or_unread() {
+        let mut s = session();
+        assert_eq!(s.apply(posted(post("p1", "random", "me", "", "@me note to self"), "O", &["me"], "me"), true), None);
+        let random = s.channels.iter().find(|c| c.id == "random").unwrap();
+        assert!(!s.unread(random));
+    }
+
+    #[test]
+    fn direct_message_notifies_with_the_sender_as_title() {
+        let mut s = session();
+        let note = s.apply(posted(post("p1", "dm", "bob", "", "lunch?"), "D", &[], "bob"), true);
+        assert_eq!(note, Some(("bob".into(), "lunch?".into())));
+    }
+
+    #[test]
+    fn reply_counts_once_even_when_it_arrives_twice() {
+        let mut s = session();
+        s.posts.insert("general".into(), vec![serde_json::from_value::<Post>(post("root", "general", "bob", "", "q")).unwrap()]);
+        let reply: Post = serde_json::from_value(post("r1", "general", "me", "root", "a")).unwrap();
+        s.apply(Ev::Sent(reply), true);
+        s.apply(posted(post("r1", "general", "me", "root", "a"), "O", &[], "me"), true);
+        assert_eq!(s.find_post("root").unwrap().reply_count, 1);
+    }
+
+    #[test]
+    fn reactions_come_and_go() {
+        let mut s = session();
+        s.posts.insert("general".into(), vec![serde_json::from_value::<Post>(post("p1", "general", "bob", "", "q")).unwrap()]);
+        let r = json!({"user_id": "bob", "post_id": "p1", "emoji_name": "+1"}).to_string();
+        s.apply(Ev::Ws(json!({"event": "reaction_added", "data": {"reaction": r}})), true);
+        s.apply(Ev::Ws(json!({"event": "reaction_added", "data": {"reaction": r}})), true);
+        assert_eq!(s.find_post("p1").unwrap().metadata.reactions.len(), 1);
+        s.apply(Ev::Ws(json!({"event": "reaction_removed", "data": {"reaction": r}})), true);
+        assert!(s.find_post("p1").unwrap().metadata.reactions.is_empty());
+    }
+
+    #[test]
+    fn viewing_elsewhere_clears_unread() {
+        let mut s = session();
+        s.apply(posted(post("p1", "random", "bob", "", "hi @me"), "O", &["me"], "bob"), true);
+        s.apply(Ev::Ws(json!({"event": "channel_viewed", "data": {"channel_id": "random"}})), true);
+        assert_eq!(s.total_mentions(), 0);
+        assert!(!s.any_unread());
+    }
+
+    #[test]
+    fn dm_title_is_the_other_person() {
+        let mut s = session();
+        s.users.insert("bob".into(), User { id: "bob".into(), username: "bob".into(), ..Default::default() });
+        let dm = s.channels.iter().find(|c| c.id == "dm").unwrap().clone();
+        assert_eq!(s.channel_title(&dm), "bob");
+    }
+
+    #[test]
+    fn preferences_change_live() {
+        let mut s = session();
+        assert!(!s.hide_join_leave());
+        assert!(s.clock_24h());
+        let prefs = json!([{"category": "advanced_settings", "name": "join_leave", "value": "false"},
+                           {"category": "display_settings", "name": "use_military_time", "value": "false"}]);
+        s.apply(Ev::Ws(json!({"event": "preferences_changed", "data": {"preferences": prefs.to_string()}})), true);
+        assert!(s.hide_join_leave());
+        assert!(!s.clock_24h());
+    }
+
+    #[test]
+    fn expired_session_signs_out() {
+        let mut s = session();
+        s.apply(Ev::Expired, true);
+        assert_eq!(s.phase, Phase::SignedOut);
+        assert!(s.expired);
+    }
+}

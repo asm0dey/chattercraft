@@ -570,22 +570,42 @@ mod tests {
         assert_eq!(check_name(" ", &ex, None), Some("Name is required."));
     }
 
-    /// Needs a server on 127.0.0.1:8065 (docker run -p 8065:8065 mattermost/mattermost-preview).
+    /// Against a real server on 127.0.0.1:8065, set up with sample users and messages if it is
+    /// empty: `docker run -p 8065:8065 mattermost/mattermost-preview`, then
+    /// `cargo test -- --include-ignored` (the CI workflow does this).
     #[test]
     #[ignore]
     fn validates_local_server() {
+        const URL: &str = "http://127.0.0.1:8065";
+        const PW: &str = "Passw0rd!123";
         let v = validate("127.0.0.1:8065", &[], None);
         assert_eq!(v.status, Status::Insecure, "{v:?}");
-        assert_eq!(v.url, "http://127.0.0.1:8065");
+        assert_eq!(v.url, URL);
         assert_eq!(validate("127.0.0.1:1", &[], None).status, Status::NotMattermost);
-        let api = Api::new("http://127.0.0.1:8065", None);
-        let (token, me) = api.login("alice", "Passw0rd!123", "").expect("login");
+        let anon = Api::new(URL, None);
+        // the first account on a fresh server may sign up without an invite
+        if anon.login("alice", PW, "").is_err() {
+            anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW})).expect("create alice");
+        }
+        let (token, me) = anon.login("alice", PW, "").expect("login");
         assert_eq!(me.username, "alice");
-        assert!(api.login("alice", "wrong", "").is_err());
-        let api = Api::new("http://127.0.0.1:8065", Some(token));
+        assert!(anon.login("alice", "wrong", "").is_err());
+        let api = Api::new(URL, Some(token));
+        if api.user_by_username("bob").is_err() {
+            api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW})).expect("create bob");
+        }
+        let bob = api.user_by_username("bob").unwrap();
+        if api.teams().unwrap().is_empty() {
+            api.post::<Value>("teams", &json!({"name": "design-studio", "display_name": "Design Studio", "type": "O"})).expect("team");
+        }
         let team = &api.teams().unwrap()[0];
+        let _ = api.post::<Value>(&format!("teams/{}/members", team.id), &json!({"team_id": team.id, "user_id": bob.id}));
         let ch = api.channels(&team.id).unwrap();
         let ts = ch.iter().find(|c| c.name == "town-square").unwrap();
+        if !api.posts(&ts.id).unwrap().iter().any(|p| p.message.starts_with("Good morning")) {
+            let root = api.create_post(&ts.id, "Good morning! The new build is up on staging.", "").unwrap();
+            api.create_post(&ts.id, "Great, ping me if anything breaks.", &root.id).unwrap();
+        }
         let root = api.posts(&ts.id).unwrap().into_iter().find(|p| p.message.starts_with("Good morning")).unwrap();
         assert!(api.thread(&root.id).unwrap().len() >= 2);
         let me = api.me().unwrap();
@@ -596,7 +616,6 @@ mod tests {
         let mine = api.create_post(&ts.id, "typo", "").unwrap();
         assert_eq!(api.edit_post(&mine.id, "fixed").unwrap().message, "fixed");
         api.delete_post(&mine.id).unwrap();
-        let bob = api.user_by_username("bob").unwrap();
         assert_eq!(api.direct_channel(&me.id, &bob.id).unwrap().kind, "D");
         assert!(api.posts(&ts.id).unwrap().iter().any(|p| p.id == root.id && p.reply_count >= 1));
     }
