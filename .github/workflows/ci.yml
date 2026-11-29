@@ -23,8 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # "release" in the key: the first Linux cache was saved before there was a release build,
+      # and a cache with the same key is never replaced
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
+        with:
+          key: release
+      - run: cargo build --locked --release
       - name: Wait for the Mattermost server
         run: |
           for i in $(seq 1 60); do
@@ -32,8 +36,7 @@ jobs:
             sleep 5
           done
           exit 1
-      - run: cargo test --locked -- --include-ignored
-      - run: cargo build --locked --release
+      - run: cargo test --locked --release -- --include-ignored
       - uses: actions/upload-artifact@v7
         with:
           name: chattercraft-linux-x86_64
@@ -44,9 +47,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # "release" in the key: the first Linux cache was saved before there was a release build,
+      # and a cache with the same key is never replaced
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked
+        with:
+          key: release
+      - run: cargo build --locked --release
+      - run: cargo test --locked --release
       - run: sh build-macos.sh
       - run: cd target && ditto -c -k --keepParent Chattercraft.app Chattercraft-macos.zip
       - uses: actions/upload-artifact@v7
@@ -59,10 +66,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # "release" in the key: the first Linux cache was saved before there was a release build,
+      # and a cache with the same key is never replaced
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked
+        with:
+          key: release
       - run: cargo build --locked --release
+      - run: cargo test --locked --release
       - uses: actions/upload-artifact@v7
         with:
           name: chattercraft-windows-x86_64
