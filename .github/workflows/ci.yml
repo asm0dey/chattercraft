@@ -27,7 +27,7 @@ jobs:
           exit 1
       - run: cargo test --locked -- --include-ignored
       - run: cargo build --locked --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chattercraft-linux-x86_64
           path: target/release/chattercraft
@@ -42,7 +42,7 @@ jobs:
       - run: cargo test --locked
       - run: sh build-macos.sh
       - run: cd target && ditto -c -k --keepParent Chattercraft.app Chattercraft-macos.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chattercraft-macos-arm64
           path: target/Chattercraft-macos.zip
@@ -56,7 +56,7 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chattercraft-windows-x86_64
           path: target/release/chattercraft.exe
