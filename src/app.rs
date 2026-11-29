@@ -1290,7 +1290,14 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
     let id = Id::unique(id);
     let focused = ui.memory(|m| m.has_focus(id));
     let mods = if ctrl_send { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
-    let send_key = focused && ui.input_mut(|i| i.consume_key(mods, Key::Enter));
+    // exactly Enter (or Ctrl+Enter): egui's consume_key would also take Shift+Enter, which makes a new line
+    let send_key = focused
+        && ui.input_mut(|i| {
+            let at = i.events.iter().position(|e| {
+                matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.matches_exact(mods))
+            });
+            at.map(|at| i.events.remove(at)).is_some()
+        });
     let mut send = false;
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -2635,5 +2642,55 @@ mod remind_tests {
         assert!(at > chrono::Utc::now().timestamp());
         assert_eq!(local_time("2026-13-40", "09:00"), None);
         assert_eq!(local_time("2026-12-01", "9am"), None);
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+
+    /// Runs one frame of the message box with these key presses; returns (sent, text after).
+    fn press(text: &str, keys: &[(Key, egui::Modifiers)], ctrl_send: bool) -> (bool, String) {
+        let ctx = egui::Context::default();
+        let mut text = text.to_string();
+        let mut sent = false;
+        let id = Id::unique("main_box");
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, text: &mut String, sent: &mut bool| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    *sent |= composer(ui, "main_box", text, "Write", ctrl_send);
+                });
+            });
+            // no renderer here: drop the font texture updates
+            out.textures_delta.clear();
+        };
+        frame(&ctx, vec![], &mut text, &mut sent);
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&ctx, vec![], &mut text, &mut sent);
+        let events = keys
+            .iter()
+            .map(|(k, m)| egui::Event::Key { key: *k, physical_key: None, pressed: true, repeat: false, modifiers: *m })
+            .collect();
+        frame(&ctx, events, &mut text, &mut sent);
+        (sent, text)
+    }
+
+    #[test]
+    fn enter_sends_and_shift_enter_adds_a_line() {
+        let (sent, text) = press("hello", &[(Key::Enter, egui::Modifiers::NONE)], false);
+        assert!(sent, "Enter sends");
+        assert_eq!(text, "hello", "and adds no new line");
+        let (sent, text) = press("hello", &[(Key::Enter, egui::Modifiers::SHIFT)], false);
+        assert!(!sent, "Shift+Enter does not send");
+        assert!(text.contains('\n'), "Shift+Enter adds a line: {text:?}");
+    }
+
+    #[test]
+    fn ctrl_enter_mode() {
+        let (sent, text) = press("```code", &[(Key::Enter, egui::Modifiers::NONE)], true);
+        assert!(!sent && text.contains('\n'), "Enter adds a line in a code block");
+        let (sent, _) = press("```code", &[(Key::Enter, egui::Modifiers::COMMAND)], true);
+        assert!(sent, "Ctrl+Enter sends");
     }
 }
