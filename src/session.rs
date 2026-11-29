@@ -22,6 +22,7 @@ pub enum Ev {
     /// a profile card's user with their status ("online", "away", ...) and last activity time
     Profile(User, String, i64),
     Unread(String, i64, i64),
+    Left(String),
     Image(String, Option<egui::ColorImage>),
     Deleted(String, String),
     Ws(Value),
@@ -109,6 +110,13 @@ pub struct Session {
     pub report_link: String,
     /// channels visited before / after the current one (History > Back / Forward)
     back: Vec<String>,
+    /// open tabs (channel ids) and the one showing, as the original's closeable tabs
+    pub tabs: Vec<String>,
+    pub tab: usize,
+    /// channel waiting for "Leave Channel" to be confirmed
+    pub leaving: Option<String>,
+    /// "Add Members": (channel id, username typed so far)
+    pub adding_member: Option<(String, String)>,
     forward: Vec<String>,
     pub email_login: bool,
     sso_alive: Option<Arc<AtomicBool>>,
@@ -161,6 +169,10 @@ impl Session {
             server_version: String::new(),
             report_link: String::new(),
             back: vec![],
+            tabs: vec![],
+            tab: 0,
+            leaving: None,
+            adding_member: None,
             forward: vec![],
             email_login: true,
             sso_alive: None,
@@ -436,8 +448,171 @@ impl Session {
         }
     }
 
+    // ---------- tabs ----------
+
+    /// Right-click > Open in New Tab.
+    pub fn open_in_new_tab(&mut self, id: &str) {
+        if let Some(prev) = self.channel.clone() {
+            self.back.push(prev);
+        }
+        self.tabs.push(id.to_string());
+        self.tab = self.tabs.len() - 1;
+        self.show_channel(id);
+    }
+
+    pub fn select_tab(&mut self, i: usize) {
+        if let Some(id) = self.tabs.get(i).cloned() {
+            self.tab = i;
+            self.show_channel(&id);
+        }
+    }
+
+    /// Closes a tab; the last one stays.
+    pub fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() <= 1 || i >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(i);
+        if self.tab > i || self.tab >= self.tabs.len() {
+            self.tab = self.tab.saturating_sub(1);
+        }
+        let id = self.tabs[self.tab].clone();
+        if self.channel.as_deref() != Some(&id) {
+            self.show_channel(&id);
+        }
+    }
+
+    // ---------- channel menu ----------
+
+    pub fn is_favorite(&self, channel: &str) -> bool {
+        self.pref("favorite_channel", channel) == Some("true")
+    }
+
+    pub fn set_favorite(&mut self, channel: &str, on: bool) {
+        if on {
+            self.set_pref("favorite_channel", channel, "true");
+        } else {
+            self.delete_pref("favorite_channel", channel);
+        }
+    }
+
+    pub fn is_muted(&self, channel: &str) -> bool {
+        self.members.get(channel).is_some_and(|m| m.notify_props["mark_unread"].as_str() == Some("mention"))
+    }
+
+    /// Mute Channel: only mentions mark it unread (notify_props.mark_unread = "mention").
+    pub fn set_muted(&mut self, channel: &str, on: bool) {
+        let value = if on { "mention" } else { "all" };
+        if let Some(m) = self.members.get_mut(channel) {
+            if !m.notify_props.is_object() {
+                m.notify_props = json!({});
+            }
+            m.notify_props["mark_unread"] = json!(value);
+        }
+        let body = json!({"user_id": self.me.id, "channel_id": channel, "mark_unread": value});
+        let path = format!("channels/{channel}/members/{}/notify_props", self.me.id);
+        self.spawn(move |api| api.send_json(reqwest::Method::PUT, &path, &body).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+    }
+
+    /// Channel > Mark as Unread: unread from its newest message.
+    pub fn mark_channel_unread(&mut self, channel: &str) {
+        let (me, cid) = (self.me.id.clone(), channel.to_string());
+        self.spawn(move |api| {
+            let latest = api.get::<Value>(&format!("channels/{cid}/posts?per_page=1")).ok();
+            let Some(post) = latest.as_ref().and_then(|v| v["order"][0].as_str()) else { return Ev::Info(String::new()) };
+            match api.send_json(reqwest::Method::POST, &format!("users/{me}/posts/{post}/set_unread"), &json!({})) {
+                Ok(v) => Ev::Unread(cid, v["msg_count"].as_i64().unwrap_or(0), v["mention_count"].as_i64().unwrap_or(0)),
+                Err(e) => err_ev(e),
+            }
+        });
+    }
+
+    pub fn leave_channel(&mut self, channel: &str) {
+        let path = format!("channels/{channel}/members/{}", self.me.id);
+        let cid = channel.to_string();
+        self.spawn(move |api| api.delete(&path).map(|_| Ev::Left(cid.clone())).unwrap_or_else(err_ev));
+    }
+
+    pub fn add_member(&mut self, channel: &str, username: &str) {
+        let (cid, name) = (channel.to_string(), username.trim().trim_start_matches('@').to_string());
+        self.spawn(move |api| {
+            let added = api.user_by_username(&name).and_then(|u| api.post::<Value>(&format!("channels/{cid}/members"), &json!({"user_id": u.id})));
+            match added {
+                Ok(_) => Ev::Info(format!("Added @{name} to the channel")),
+                Err(e) => Ev::Error(format!("Could not add @{name}: {e}")),
+            }
+        });
+    }
+
+    /// Close Conversation: hides a direct or group message from the sidebar, as the web app does.
+    pub fn close_conversation(&mut self, channel: &str) {
+        let Some(c) = self.channels.iter().find(|c| c.id == channel).cloned() else { return };
+        if c.kind == "D" {
+            let other = c.name.split("__").find(|id| *id != self.me.id).unwrap_or(&self.me.id).to_string();
+            self.set_pref("direct_channel_show", &other, "false");
+        } else {
+            self.set_pref("group_channel_show", channel, "false");
+        }
+        self.after_removed(channel);
+    }
+
+    /// Whether a direct or group message was closed (and has no new message since).
+    pub fn is_hidden(&self, c: &Channel) -> bool {
+        let hidden = match c.kind.as_str() {
+            "D" => {
+                let other = c.name.split("__").find(|id| *id != self.me.id).unwrap_or(&self.me.id);
+                self.pref("direct_channel_show", other) == Some("false")
+            }
+            "G" => self.pref("group_channel_show", &c.id) == Some("false"),
+            _ => false,
+        };
+        hidden && !self.unread(c)
+    }
+
+    /// Link to a channel, as the web app's "Copy Link".
+    pub fn channel_link(&self, c: &Channel) -> String {
+        let team = self.teams.iter().find(|t| Some(&t.id) == self.team.as_ref()).map(|t| t.name.as_str()).unwrap_or("_redirect");
+        match c.kind.as_str() {
+            "D" => format!("{}/{team}/messages/@{}", self.api.base, self.channel_title(c).trim_end_matches(" (you)")),
+            "G" => format!("{}/{team}/messages/{}", self.api.base, c.name),
+            _ => format!("{}/{team}/channels/{}", self.api.base, c.name),
+        }
+    }
+
+    fn delete_pref(&mut self, category: &str, name: &str) {
+        self.prefs.remove(&format!("{category}/{name}"));
+        let body = json!([{"user_id": self.me.id, "category": category, "name": name, "value": "true"}]);
+        let path = format!("users/{}/preferences/delete", self.me.id);
+        self.spawn(move |api| api.send_json(reqwest::Method::POST, &path, &body).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+    }
+
+    /// A channel left or closed: drop its tabs and, if it was showing, go to the team's default.
+    fn after_removed(&mut self, channel: &str) {
+        self.tabs.retain(|t| t != channel);
+        if self.tabs.is_empty() {
+            self.tab = 0;
+        } else {
+            self.tab = self.tab.min(self.tabs.len() - 1);
+        }
+        if self.channel.as_deref() == Some(channel) {
+            self.channel = None;
+            if let Some(next) = self.tabs.get(self.tab).cloned() {
+                self.show_channel(&next);
+            } else if let Some(team) = self.team.clone() {
+                self.select_team(&team);
+            }
+        }
+    }
+
     fn show_channel(&mut self, id: &str) {
         self.channel = Some(id.to_string());
+        if self.tabs.is_empty() {
+            self.tabs.push(id.to_string());
+            self.tab = 0;
+        } else {
+            self.tab = self.tab.min(self.tabs.len() - 1);
+            self.tabs[self.tab] = id.to_string();
+        }
         if let Some(team) = &self.team {
             crate::config::LastOpen::remember(&self.url, team, id);
         }
@@ -564,10 +739,7 @@ impl Session {
             self.set_pref("flagged_post", post, "true");
             return;
         }
-        self.prefs.remove(&format!("flagged_post/{post}"));
-        let body = json!([{"user_id": self.me.id, "category": "flagged_post", "name": post, "value": "true"}]);
-        let path = format!("users/{}/preferences/delete", self.me.id);
-        self.spawn(move |api| api.send_json(reqwest::Method::POST, &path, &body).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+        self.delete_pref("flagged_post", post);
     }
 
     /// The user's theme for the current team (a team-specific one wins), if any.
@@ -796,6 +968,11 @@ impl Session {
                 };
                 self.images.insert(key, pic);
             }
+            Ev::Left(cid) => {
+                self.channels.retain(|c| c.id != cid);
+                self.members.remove(&cid);
+                self.after_removed(&cid);
+            }
             Ev::Unread(cid, msgs, mentions) => {
                 if let Some(m) = self.members.get_mut(&cid) {
                     m.msg_count = msgs;
@@ -809,7 +986,7 @@ impl Session {
             Ev::DmReady(c) => {
                 let id = c.id.clone();
                 if !self.channels.iter().any(|x| x.id == id) {
-                    self.members.insert(id.clone(), Member { channel_id: id.clone(), msg_count: c.total_msg_count, mention_count: 0, last_viewed_at: 0 });
+                    self.members.insert(id.clone(), Member { channel_id: id.clone(), msg_count: c.total_msg_count, mention_count: 0, last_viewed_at: 0, notify_props: Value::Null });
                     self.channels.push(c);
                 }
                 self.open_channel(&id);
@@ -916,6 +1093,13 @@ impl Session {
                     }
                 }
             }
+            "channel_member_updated" => {
+                if let Some(m) = data["channelMember"].as_str().and_then(|s| serde_json::from_str::<Member>(s).ok()) {
+                    if let Some(old) = self.members.get_mut(&m.channel_id) {
+                        old.notify_props = m.notify_props;
+                    }
+                }
+            }
             "channel_viewed" => {
                 if let Some(cid) = data["channel_id"].as_str() {
                     let total = self.channels.iter().find(|c| c.id == cid).map(|c| c.total_msg_count);
@@ -1019,7 +1203,7 @@ mod tests {
         };
         s.channels = vec![ch("general", "O", "general"), ch("random", "O", "random"), ch("dm", "D", "me__bob")];
         for c in &s.channels {
-            s.members.insert(c.id.clone(), Member { channel_id: c.id.clone(), msg_count: 5, mention_count: 0, last_viewed_at: 0 });
+            s.members.insert(c.id.clone(), Member { channel_id: c.id.clone(), msg_count: 5, mention_count: 0, last_viewed_at: 0, notify_props: Value::Null });
         }
         s.channel = Some("general".into());
         s
@@ -1134,6 +1318,46 @@ mod tests {
         s.apply(Ev::Ws(json!({"event": "preferences_changed", "data": {"preferences": prefs.to_string()}})), true);
         assert!(s.hide_join_leave());
         assert!(!s.clock_24h());
+    }
+
+    #[test]
+    fn tabs_open_switch_and_close() {
+        let mut s = session();
+        s.open_channel("general");
+        assert_eq!(s.tabs, ["general"]);
+        s.open_in_new_tab("random");
+        assert_eq!((s.tabs.clone(), s.tab), (vec!["general".to_string(), "random".to_string()], 1));
+        // switching channel inside a tab changes that tab only
+        s.open_channel("dm");
+        assert_eq!(s.tabs, ["general", "dm"]);
+        s.select_tab(0);
+        assert_eq!(s.channel.as_deref(), Some("general"));
+        s.close_tab(0);
+        assert_eq!((s.tabs.clone(), s.tab, s.channel.clone()), (vec!["dm".to_string()], 0, Some("dm".to_string())));
+        s.close_tab(0);
+        assert_eq!(s.tabs, ["dm"], "the last tab stays");
+    }
+
+    #[test]
+    fn closed_conversation_hides_until_a_new_message() {
+        let mut s = session();
+        s.prefs.insert("direct_channel_show/bob".into(), "false".into());
+        let dm = s.channels.iter().find(|c| c.id == "dm").unwrap().clone();
+        assert!(s.is_hidden(&dm));
+        s.apply(posted(post("p1", "dm", "bob", "", "ping"), "D", &[], "bob"), true);
+        let dm = s.channels.iter().find(|c| c.id == "dm").unwrap().clone();
+        assert!(!s.is_hidden(&dm));
+    }
+
+    #[test]
+    fn muted_and_favorite_channels() {
+        let mut s = session();
+        assert!(!s.is_muted("random") && !s.is_favorite("random"));
+        s.set_muted("random", true);
+        s.set_favorite("random", true);
+        assert!(s.is_muted("random") && s.is_favorite("random"));
+        s.set_favorite("random", false);
+        assert!(!s.is_favorite("random"));
     }
 
     #[test]

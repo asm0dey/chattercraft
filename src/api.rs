@@ -81,6 +81,9 @@ pub struct Member {
     pub mention_count: i64,
     #[serde(default)]
     pub last_viewed_at: i64,
+    /// `mark_unread: "mention"` is a muted channel
+    #[serde(default)]
+    pub notify_props: Value,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]

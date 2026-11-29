@@ -42,6 +42,7 @@ enum Action {
     React(String, String),
     Hover(String),
     LoadImage(String),
+    Chan(String, ChanOp),
     Unpin,
     Edit(String),
     Delete(String),
@@ -456,14 +457,43 @@ impl App {
                     ui.close();
                 }
             });
-            if let Some(s) = self.sessions.get(active).filter(|s| s.phase == Phase::Ready) {
-                if let Some(c) = s.current_channel() {
-                    ui.add_space(12.0);
-                    egui::Frame::new()
-                        .fill(if self.cfg.dark_mode { Color32::from_rgb(0x3a, 0x3b, 0x3f) } else { Color32::WHITE })
-                        .corner_radius(6)
-                        .inner_margin(Margin::symmetric(16, 6))
-                        .show(ui, |ui| ui.label(RichText::new(s.channel_title(c)).color(fg)));
+            // tabs, as the original's: the one showing is white; × closes one (the last one stays)
+            let dark = self.cfg.dark_mode;
+            if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
+                ui.add_space(8.0);
+                let (mut pick, mut close) = (None, None);
+                let many = s.tabs.len() > 1;
+                for (i, cid) in s.tabs.iter().enumerate() {
+                    let Some(c) = s.channels.iter().find(|c| &c.id == cid) else { continue };
+                    let showing = i == s.tab;
+                    let fill = match (showing, dark) {
+                        (true, false) => Color32::WHITE,
+                        (true, true) => Color32::from_rgb(0x3a, 0x3b, 0x3f),
+                        _ => Color32::TRANSPARENT,
+                    };
+                    let unread = !showing && (s.unread(c) || s.mentions(c) > 0);
+                    let frame = egui::Frame::new().fill(fill).corner_radius(6).inner_margin(Margin { left: 14, right: if many { 6 } else { 14 }, top: 5, bottom: 5 });
+                    let tab = frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut title = RichText::new(s.channel_title(c)).color(fg);
+                            if unread {
+                                title = title.family(crate::markdown::bold());
+                            }
+                            let label = ui.add(egui::Label::new(title).sense(egui::Sense::click()));
+                            if label.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                pick = Some(i);
+                            }
+                            if many && ui.add(egui::Button::new(RichText::new("✕").size(12.0).color(faded(fg, 0.7))).frame(false)).on_hover_text("Close Tab").clicked() {
+                                close = Some(i);
+                            }
+                        });
+                    });
+                    let _ = tab;
+                }
+                if let Some(i) = close {
+                    s.close_tab(i);
+                } else if let Some(i) = pick {
+                    s.select_tab(i);
                 }
             }
             if total_other > 0 {
@@ -625,13 +655,26 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(8.0);
                     let team = s.team.clone().unwrap_or_default();
-                    let mut chans: Vec<_> = s.channels.iter().filter(|c| (c.kind == "O" || c.kind == "P") && c.team_id == team).collect();
+                    let current = s.channel.clone().unwrap_or_default();
+                    let in_team = |c: &&crate::api::Channel| c.team_id == team || c.kind == "D" || c.kind == "G";
+                    let mut favs: Vec<_> = s.channels.iter().filter(in_team).filter(|c| s.is_favorite(&c.id)).collect();
+                    favs.sort_by_key(|c| s.channel_title(c).to_lowercase());
+                    let mut chans: Vec<_> =
+                        s.channels.iter().filter(|c| (c.kind == "O" || c.kind == "P") && c.team_id == team && !s.is_favorite(&c.id)).collect();
                     chans.sort_by_key(|c| s.channel_title(c).to_lowercase());
-                    let mut dms: Vec<_> = s.channels.iter().filter(|c| c.kind == "D" || c.kind == "G").collect();
+                    // closed conversations stay out of the list until a new message arrives
+                    let mut dms: Vec<_> = s
+                        .channels
+                        .iter()
+                        .filter(|c| (c.kind == "D" || c.kind == "G") && !s.is_favorite(&c.id) && (!s.is_hidden(c) || c.id == current))
+                        .collect();
                     dms.sort_by_key(|c| std::cmp::Reverse(c.last_post_at));
                     // "Number of direct messages to show" (Sidebar settings), 40 by default
                     dms.truncate(s.pref("sidebar_settings", "limit_visible_dms_gms").and_then(|v| v.parse().ok()).unwrap_or(40));
-                    for (title, list) in [("CHANNELS", chans), ("DIRECT MESSAGES", dms)] {
+                    for (title, list) in [("FAVORITES", favs), ("CHANNELS", chans), ("DIRECT MESSAGES", dms)] {
+                        if list.is_empty() && title == "FAVORITES" {
+                            continue;
+                        }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
@@ -647,9 +690,27 @@ impl App {
                             let selected = s.channel.as_deref() == Some(&c.id);
                             let unread = s.unread(c);
                             let m = s.mentions(c);
-                            if sidebar_row(ui, s, icon, &s.channel_title(c), selected, unread, m, &mut actions) {
+                            let row = sidebar_row(ui, s, icon, &s.channel_title(c), selected, unread, m, s.is_muted(&c.id), &mut actions);
+                            if row.clicked() {
                                 actions.push(Action::Channel(c.id.clone()));
                             }
+                            // the "⋮" on hover and the same menu on right-click, as in the web app
+                            let dots_rect = egui::Rect::from_center_size(
+                                egui::pos2(row.rect.right() - if m > 0 { 58.0 } else { 22.0 }, row.rect.center().y),
+                                Vec2::new(24.0, 26.0),
+                            );
+                            let dots = ui.interact(dots_rect, Id::unique(("channel-menu", &c.id)), egui::Sense::click());
+                            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&dots));
+                            if row.hovered() || dots.hovered() || open {
+                                if dots.hovered() || open {
+                                    ui.painter().rect_filled(dots_rect, 4, faded(th().sidebar_text, 0.16));
+                                }
+                                for dy in [-5.0, 0.0, 5.0] {
+                                    ui.painter().circle_filled(dots_rect.center() + Vec2::new(0.0, dy), 1.6, th().sidebar_text);
+                                }
+                            }
+                            egui::Popup::menu(&dots).show(|ui| channel_menu(ui, s, c, &mut actions));
+                            row.context_menu(|ui| channel_menu(ui, s, c, &mut actions));
                         }
                     }
                     ui.add_space(12.0);
@@ -1016,6 +1077,17 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
             Action::React(post, emoji) => s.toggle_reaction(&post, &emoji),
             Action::Hover(id) => s.hovered = Some(id),
             Action::LoadImage(key) => s.load_image(&key),
+            Action::Chan(id, op) => match op {
+                ChanOp::NewTab => s.open_in_new_tab(&id),
+                ChanOp::MarkUnread => s.mark_channel_unread(&id),
+                ChanOp::Favorite(on) => s.set_favorite(&id, on),
+                ChanOp::Mute(on) => s.set_muted(&id, on),
+                ChanOp::AddMembers => s.adding_member = Some((id, String::new())),
+                // private channels ask first, as the web app does; public ones can be rejoined
+                ChanOp::Leave if s.channels.iter().any(|c| c.id == id && c.kind == "P") => s.leaving = Some(id),
+                ChanOp::Leave => s.leave_channel(&id),
+                ChanOp::CloseConversation => s.close_conversation(&id),
+            },
             Action::Unpin => s.pin_bottom_until = None,
             Action::Edit(id) => s.editing = s.find_post(&id).map(|p| (id.clone(), p.message.clone())),
             Action::Delete(id) => s.deleting = Some(id),
@@ -1107,7 +1179,8 @@ fn paint_channel_icon(p: &egui::Painter, c: egui::Pos2, private: bool, col: Colo
     }
 }
 
-fn sidebar_row(ui: &mut egui::Ui, s: &Session, icon: RowIcon, name: &str, selected: bool, unread: bool, mentions: i64, actions: &mut Vec<Action>) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn sidebar_row(ui: &mut egui::Ui, s: &Session, icon: RowIcon, name: &str, selected: bool, unread: bool, mentions: i64, muted: bool, actions: &mut Vec<Action>) -> egui::Response {
     let t = th();
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), egui::Sense::click());
@@ -1117,8 +1190,9 @@ fn sidebar_row(ui: &mut egui::Ui, s: &Session, icon: RowIcon, name: &str, select
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 0, t.sidebar_hover);
     }
-    let bright = selected || unread || mentions > 0;
-    let col = if bright { t.sidebar_text } else { faded(t.sidebar_text, 0.64) };
+    // a muted channel reads as read unless someone mentions you
+    let bright = selected || (unread && !muted) || mentions > 0;
+    let col = if bright { t.sidebar_text } else { faded(t.sidebar_text, if muted { 0.4 } else { 0.64 }) };
     let ic = rect.left_center() + Vec2::new(26.0, 0.0);
     match icon {
         RowIcon::Public => paint_channel_icon(ui.painter(), ic, false, col),
@@ -1147,7 +1221,60 @@ fn sidebar_row(ui: &mut egui::Ui, s: &Session, icon: RowIcon, name: &str, select
         ui.painter().rect_filled(r, 9, t.mention_bg);
         ui.painter().text(c, egui::Align2::CENTER_CENTER, mentions.min(99).to_string(), egui::FontId::new(11.0, crate::markdown::bold()), t.mention_fg);
     }
-    resp.clicked()
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum ChanOp {
+    NewTab,
+    MarkUnread,
+    Favorite(bool),
+    Mute(bool),
+    AddMembers,
+    Leave,
+    CloseConversation,
+}
+
+/// A channel's menu (its "⋮" in the sidebar, or right-click), as in the original.
+fn channel_menu(ui: &mut egui::Ui, s: &Session, c: &crate::api::Channel, actions: &mut Vec<Action>) {
+    ui.set_min_width(220.0);
+    let fav = s.is_favorite(&c.id);
+    let muted = s.is_muted(&c.id);
+    let conversation = c.kind == "D" || c.kind == "G";
+    let mut item = |ui: &mut egui::Ui, label: &str, op: ChanOp| {
+        if ui.add(egui::Button::new(label).frame(false).min_size(Vec2::new(210.0, 28.0))).clicked() {
+            actions.push(Action::Chan(c.id.clone(), op));
+            ui.close();
+        }
+    };
+    item(ui, "Open in New Tab", ChanOp::NewTab);
+    ui.separator();
+    item(ui, "Mark as Unread", ChanOp::MarkUnread);
+    item(ui, if fav { "Unfavorite" } else { "Favorite" }, ChanOp::Favorite(!fav));
+    let mute_label = match (muted, conversation) {
+        (false, false) => "Mute Channel",
+        (true, false) => "Unmute Channel",
+        (false, true) => "Mute Conversation",
+        (true, true) => "Unmute Conversation",
+    };
+    item(ui, mute_label, ChanOp::Mute(!muted));
+    ui.separator();
+    if ui.add(egui::Button::new("Copy Link").frame(false).min_size(Vec2::new(210.0, 28.0))).clicked() {
+        ui.ctx().copy_text(s.channel_link(c));
+        ui.close();
+    }
+    if !conversation {
+        item(ui, "Add Members", ChanOp::AddMembers);
+    }
+    // Town Square can't be left
+    if c.name != "town-square" {
+        ui.separator();
+        let (label, op) = if conversation { ("Close Conversation", ChanOp::CloseConversation) } else { ("Leave Channel", ChanOp::Leave) };
+        if ui.add(egui::Button::new(RichText::new(label).color(th().error)).frame(false).min_size(Vec2::new(210.0, 28.0))).clicked() {
+            actions.push(Action::Chan(c.id.clone(), op));
+            ui.close();
+        }
+    }
 }
 
 /// Message box like the web app's: the text on top, a formatting toolbar and a send button below.
@@ -1493,12 +1620,31 @@ enum Glyph {
 }
 
 /// Small one-colour icons of the message action bar, drawn with shapes.
-fn icon_button(ui: &mut egui::Ui, glyph: Glyph, active: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+/// One evenly sized cell of the message hover bar, highlighted under the pointer.
+fn bar_cell(ui: &mut egui::Ui, active: bool) -> (egui::Rect, egui::Response, Color32) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 4, faded(th().button_bg, 0.16));
     }
     let col = if resp.hovered() || active { th().button_bg } else { faded(th().center_text, 0.64) };
+    (r, resp.on_hover_cursor(egui::CursorIcon::PointingHand), col)
+}
+
+/// A quick-reaction cell: the emoji picture centred at 22 px.
+fn emoji_cell(ui: &mut egui::Ui, s: &Session, name: &str, actions: &mut Vec<Action>) -> egui::Response {
+    let (r, resp, _) = bar_cell(ui, false);
+    let at = egui::Rect::from_center_size(r.center(), Vec2::splat(22.0));
+    match emoji_image(s, name, 22.0, actions) {
+        Some(img) => img.paint_at(ui, at),
+        None => {
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, crate::emoji::glyph(name).unwrap_or_default(), egui::FontId::proportional(18.0), th().center_text);
+        }
+    }
+    resp.on_hover_text(format!(":{name}:"))
+}
+
+fn icon_button(ui: &mut egui::Ui, glyph: Glyph, active: bool) -> egui::Response {
+    let (r, resp, col) = bar_cell(ui, active);
     let (c, st, p) = (r.center(), Stroke::new(1.5, col), ui.painter());
     match glyph {
         Glyph::Smiley => {
@@ -1535,7 +1681,7 @@ fn icon_button(ui: &mut egui::Ui, glyph: Glyph, active: bool) -> egui::Response 
             }
         }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Floating actions on the hovered message, as in the web app: recent reactions, add reaction,
@@ -1549,15 +1695,11 @@ fn action_bar(ui: &mut egui::Ui, s: &Session, p: &Post, rect: egui::Rect, key: &
         .fixed_pos(rect.right_top() + Vec2::new(-8.0, -16.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(Margin::symmetric(4, 2)).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(Margin::same(4)).corner_radius(8).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for name in ["heart", "+1", "fire"] {
-                        let btn = match emoji_image(s, name, 20.0, actions) {
-                            Some(img) => egui::Button::new(img).frame(false),
-                            None => egui::Button::new(RichText::new(crate::emoji::glyph(name).unwrap_or_default()).size(15.0)).frame(false),
-                        };
-                        if ui.add(btn).on_hover_text(format!(":{name}:")).clicked() {
+                        if emoji_cell(ui, s, name, actions).clicked() {
                             actions.push(Action::React(p.id.clone(), name.into()));
                         }
                     }
@@ -1742,6 +1884,48 @@ fn post_dialogs(ctx: &egui::Context, s: &mut Session) {
             s.save_edit();
         } else if cancel {
             s.editing = None;
+        }
+    }
+    if let Some(cid) = s.leaving.clone() {
+        let name = s.channels.iter().find(|c| c.id == cid).map(|c| s.channel_title(c)).unwrap_or_default();
+        let (mut yes, mut no) = (false, false);
+        egui::Modal::new(Id::unique("leave_channel")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("Leave private channel {name}"));
+            ui.label("You'll need an invitation from a member to join it again.");
+            ui.horizontal(|ui| {
+                yes = ui.add(egui::Button::new(RichText::new("Leave").color(Color32::WHITE)).fill(th().error)).clicked();
+                no = ui.button("Cancel").clicked();
+            });
+        });
+        if yes {
+            s.leave_channel(&cid);
+        }
+        if yes || no {
+            s.leaving = None;
+        }
+    }
+    if let Some((cid, mut name)) = s.adding_member.clone() {
+        let title = s.channels.iter().find(|c| c.id == cid).map(|c| s.channel_title(c)).unwrap_or_default();
+        let (mut add, mut cancel) = (false, false);
+        egui::Modal::new(Id::unique("add_members")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("Add people to {title}"));
+            let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("@username").desired_width(f32::INFINITY));
+            r.request_focus();
+            ui.horizontal(|ui| {
+                add = ui.add(egui::Button::new(RichText::new("Add").color(Color32::WHITE)).fill(th().button_bg)).clicked()
+                    || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        });
+        if add && !name.trim().is_empty() {
+            s.add_member(&cid, &name);
+            s.adding_member = None;
+        } else if cancel {
+            s.adding_member = None;
+        } else {
+            s.adding_member = Some((cid, name));
         }
     }
     if s.deleting.is_some() {

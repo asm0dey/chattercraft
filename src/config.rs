@@ -191,6 +191,9 @@ impl LastOpen {
     }
 
     pub fn get(url: &str) -> LastOnServer {
+        if cfg!(test) {
+            return LastOnServer::default();
+        }
         std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|t| serde_json::from_str::<LastOpen>(&t).ok())
@@ -199,6 +202,10 @@ impl LastOpen {
     }
 
     pub fn remember(url: &str, team: &str, channel: &str) {
+        // tests drive sessions too; they must never write the person's settings
+        if cfg!(test) {
+            return;
+        }
         let mut all: LastOpen = std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let entry = all.servers.entry(url.to_string()).or_default();
         entry.team = team.to_string();
