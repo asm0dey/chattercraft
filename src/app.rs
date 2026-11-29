@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const APP_NAME: &str = "Chattercraft";
+/// The logo (assets/logo.svg rendered at 256 px): window icon and the mark on the sign-in screens.
+pub const LOGO_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 use crate::theme::th;
 const WARN: Color32 = Color32::from_rgb(0xcc, 0x8f, 0x00);
@@ -1040,12 +1042,15 @@ fn color_for(id: &str) -> Color32 {
 }
 
 fn logo(ui: &mut egui::Ui, size: f32) {
-    // neutral mark: a speech bubble made of shapes
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let p = ui.painter();
-    p.circle_filled(r.center(), size * 0.5, th().button_bg);
-    p.circle_filled(r.center(), size * 0.28, Color32::WHITE);
-    p.circle_filled(r.center() + Vec2::new(size * 0.1, -size * 0.06), size * 0.12, th().button_bg);
+    let id = Id::unique("logo-texture");
+    let tex = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let img = image::load_from_memory(LOGO_PNG).expect("bundled logo").to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+        let tex = ui.ctx().load_texture("logo", color, egui::TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::splat(size))));
 }
 
 fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {

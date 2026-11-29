@@ -110,7 +110,7 @@ fn register_handler() -> Result<(), String> {
         let apps = dirs::data_dir().ok_or("no data folder")?.join("applications");
         std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=false\nCategories=Network;InstantMessaging;\nMimeType=x-scheme-handler/mmauth;\nStartupWMClass=chattercraft\n",
+            "[Desktop Entry]\nType=Application\nName={}\nIcon=chattercraft\nExec=\"{}\" %u\nTerminal=false\nNoDisplay=false\nCategories=Network;InstantMessaging;\nMimeType=x-scheme-handler/mmauth;\nStartupWMClass=chattercraft\n",
             crate::app::APP_NAME,
             exe.display()
         );

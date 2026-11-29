@@ -1,3 +1,5 @@
+<img src="assets/icon-128.png" width="96" alt="Chattercraft logo">
+
 # Chattercraft
 
 A native desktop client for Mattermost servers (Rust + egui), no Electron or web view.

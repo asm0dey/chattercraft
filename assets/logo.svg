@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Chattercraft: a speech bubble with a four-point spark (making, crafting) inside -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4F80F7"/>
+      <stop offset="1" stop-color="#1D3FA8"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFB547"/>
+      <stop offset="1" stop-color="#FF7A2E"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <!-- bubble with its tail at the lower left -->
+  <path d="M152 112 H360 A72 72 0 0 1 432 184 V300 A72 72 0 0 1 360 372 H232 L150 434 Q138 443 140 428 L148 372 A72 72 0 0 1 80 300 V184 A72 72 0 0 1 152 112 Z" fill="#FFFFFF"/>
+  <!-- the spark -->
+  <path d="M256 150 C266 210 286 230 346 242 C286 254 266 274 256 334 C246 274 226 254 166 242 C226 230 246 210 256 150 Z" fill="url(#spark)"/>
+  <circle cx="346" cy="166" r="16" fill="url(#spark)"/>
+</svg>
