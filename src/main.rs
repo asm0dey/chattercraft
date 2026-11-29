@@ -1,0 +1,55 @@
+use eframe::egui;
+mod api;
+mod app;
+mod badge;
+mod config;
+mod emoji;
+#[cfg(target_os = "macos")]
+mod macos;
+mod markdown;
+mod session;
+mod sso;
+mod theme;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    // started by the browser with the single sign-on callback: hand it to the running app
+    if let Some(link) = args.iter().find(|a| a.starts_with(sso::CALLBACK)) {
+        if let Err(e) = sso::forward(link) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).cloned();
+    let cfg = config::Config::load();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(app::APP_NAME)
+        .with_app_id("native-chat")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([640.0, 420.0]);
+    if screenshot.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    } else if cfg.start_in_fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    }
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    if screenshot.is_some() {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_activate_ignoring_other_apps(false);
+        }));
+    }
+    eframe::run_native(
+        app::APP_NAME,
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, screenshot)))),
+    )
+}

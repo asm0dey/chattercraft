@@ -1,0 +1,131 @@
+{
+ "version": 1,
+ "values": [
+  {
+   "name": "config version",
+   "group": "config",
+   "value": 4,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "show tray icon default",
+   "group": "config",
+   "value": true,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "minimize to tray default (linux)",
+   "group": "config",
+   "value": false,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "flash window default (linux)",
+   "group": "config",
+   "value": 0,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "show unread badge default",
+   "group": "config",
+   "value": true,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "dark mode default",
+   "group": "config",
+   "value": false,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "start in fullscreen default",
+   "group": "config",
+   "value": false,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "autostart default",
+   "group": "config",
+   "value": true,
+   "source": "index.js @1579233"
+  },
+  {
+   "name": "view limit default",
+   "group": "config",
+   "value": 15,
+   "source": "index.js @1579674"
+  },
+  {
+   "name": "default url scheme",
+   "group": "servers",
+   "value": "https://",
+   "source": "handleServerURLValidation index.js @~119000"
+  },
+  {
+   "name": "ping endpoint",
+   "group": "servers",
+   "value": "/api/v4/system/ping",
+   "source": "index.js @468056"
+  },
+  {
+   "name": "config endpoint",
+   "group": "servers",
+   "value": "/api/v4/config/client?format=old",
+   "source": "index.js @468056"
+  },
+  {
+   "name": "notification title format",
+   "group": "notifications",
+   "value": "{server}: {title}",
+   "source": "index.js @1534200"
+  },
+  {
+   "name": "posts per page",
+   "group": "chat",
+   "value": 60,
+   "estimated": true
+  },
+  {
+   "name": "login method",
+   "group": "auth",
+   "value": "password (+MFA) or personal access token",
+   "estimated": true
+  },
+  {
+   "name": "linux badge count",
+   "group": "badge",
+   "value": "mentions + (expired ? 1 : 0)",
+   "source": "index.js @1605503"
+  },
+  {
+   "name": "badge dbus interface",
+   "group": "badge",
+   "value": "com.canonical.Unity.LauncherEntry",
+   "source": "function 0x646bea0 (string @0x205a350)"
+  },
+  {
+   "name": "badge dbus signal",
+   "group": "badge",
+   "value": "Update",
+   "source": "function 0x646bea0 (string @0x1200450)"
+  },
+  {
+   "name": "badge dbus path",
+   "group": "badge",
+   "value": "/com/canonical/unity/launcherentry",
+   "source": "function 0x646bea0 (string @0x205a380)"
+  },
+  {
+   "name": "badge app uri prefix",
+   "group": "badge",
+   "value": "application://",
+   "source": "function 0x646bea0 (string @0x140aff1)"
+  },
+  {
+   "name": "badge count-visible rule",
+   "group": "badge",
+   "value": "count != 0",
+   "source": "function 0x646bdf0 (setne @0x646be44)"
+  }
+ ]
+}

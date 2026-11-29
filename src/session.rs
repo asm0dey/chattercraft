@@ -1,0 +1,924 @@
+//! One signed-in server: its data, the background calls that fill it and the live websocket.
+use crate::api::{Api, ApiError, Channel, Member, Post, Reaction, Team, User};
+use eframe::egui;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub enum Ev {
+    LoggedIn(String, User),
+    LoginFailed(String),
+    LoginOptions(Vec<(String, String)>, bool),
+    Loaded { me: User, teams: Vec<Team>, channels: Vec<Channel>, members: Vec<Member>, prefs: Vec<Value> },
+    Users(Vec<User>),
+    Posts(String, Vec<Post>),
+    Thread(Vec<Post>),
+    Sent(Post),
+    DmReady(Channel),
+    /// a profile card's user with their status ("online", "away", ...) and last activity time
+    Profile(User, String, i64),
+    Unread(String, i64, i64),
+    Image(String, Option<egui::ColorImage>),
+    Deleted(String, String),
+    Ws(Value),
+    WsUp(bool),
+    Expired,
+    Error(String),
+    Info(String),
+}
+
+pub struct Msg {
+    pub sid: u64,
+    pub ev: Ev,
+}
+
+#[derive(Clone)]
+pub struct Bus {
+    pub tx: Sender<Msg>,
+    pub ctx: egui::Context,
+}
+
+impl Bus {
+    pub fn send(&self, sid: u64, ev: Ev) {
+        let _ = self.tx.send(Msg { sid, ev });
+        self.ctx.request_repaint();
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Phase {
+    SignedOut,
+    SigningIn,
+    Loading,
+    Ready,
+}
+
+pub enum Pic {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+pub struct Session {
+    pub sid: u64,
+    pub url: String,
+    pub api: Api,
+    pub phase: Phase,
+    pub expired: bool,
+    pub me: User,
+    pub teams: Vec<Team>,
+    pub team: Option<String>,
+    pub channels: Vec<Channel>,
+    pub members: HashMap<String, Member>,
+    pub posts: HashMap<String, Vec<Post>>,
+    pub users: HashMap<String, User>,
+    pub channel: Option<String>,
+    pub thread: Option<String>,
+    pub drafts: HashMap<String, String>,
+    pub thread_draft: String,
+    /// post whose action bar is showing
+    pub hovered: Option<String>,
+    /// profile card: user id or username, and where it was clicked
+    pub profile: Option<(String, egui::Pos2)>,
+    /// post being edited: (id, text)
+    pub editing: Option<(String, String)>,
+    /// post waiting for delete confirmation
+    pub deleting: Option<String>,
+    /// pictures by key (`file:<id>` / `url:<address>`)
+    pub images: HashMap<String, Pic>,
+    /// the user's Mattermost preferences, "category/name" → value
+    pub prefs: HashMap<String, String>,
+    /// user id → (status, last activity ms)
+    pub statuses: HashMap<String, (String, i64)>,
+    /// keep the channel at its newest message while it loads (until this time)
+    pub pin_bottom_until: Option<std::time::Instant>,
+    pub error: Option<String>,
+    pub ws_up: bool,
+    // sign-in form
+    pub login_id: String,
+    pub password: String,
+    pub mfa: String,
+    pub pat: String,
+    /// single sign-on buttons: (label, path)
+    pub sso: Vec<(String, String)>,
+    pub email_login: bool,
+    sso_alive: Option<Arc<AtomicBool>>,
+    requested_users: HashSet<String>,
+    ws_alive: Option<Arc<AtomicBool>>,
+    bus: Bus,
+}
+
+pub fn err_ev(e: ApiError) -> Ev {
+    match e {
+        ApiError::Unauthorized => Ev::Expired,
+        ApiError::Other(s) => Ev::Error(s),
+    }
+}
+
+impl Session {
+    pub fn new(sid: u64, url: &str, token: Option<String>, bus: Bus) -> Session {
+        let mut s = Session {
+            sid,
+            url: url.to_string(),
+            api: Api::new(url, token.clone()),
+            phase: Phase::SignedOut,
+            expired: false,
+            me: User::default(),
+            teams: vec![],
+            team: None,
+            channels: vec![],
+            members: HashMap::new(),
+            posts: HashMap::new(),
+            users: HashMap::new(),
+            channel: None,
+            thread: None,
+            drafts: HashMap::new(),
+            thread_draft: String::new(),
+            hovered: None,
+            profile: None,
+            editing: None,
+            deleting: None,
+            images: HashMap::new(),
+            prefs: HashMap::new(),
+            statuses: HashMap::new(),
+            pin_bottom_until: None,
+            error: None,
+            ws_up: false,
+            login_id: String::new(),
+            password: String::new(),
+            mfa: String::new(),
+            pat: String::new(),
+            sso: vec![],
+            email_login: true,
+            sso_alive: None,
+            requested_users: HashSet::new(),
+            ws_alive: None,
+            bus,
+        };
+        s.spawn(|api| match api.get::<Value>("config/client?format=old") {
+            Ok(c) => Ev::LoginOptions(crate::sso::providers(&c), c["EnableSignInWithEmail"].as_str() != Some("false")),
+            Err(_) => Ev::Info(String::new()),
+        });
+        if token.is_some() {
+            s.load();
+        }
+        s
+    }
+
+    fn spawn(&self, f: impl FnOnce(&Api) -> Ev + Send + 'static) {
+        let api = self.api.clone();
+        let bus = self.bus.clone();
+        let sid = self.sid;
+        std::thread::spawn(move || bus.send(sid, f(&api)));
+    }
+
+    pub fn sign_in(&mut self) {
+        self.phase = Phase::SigningIn;
+        self.error = None;
+        let (l, p, m) = (self.login_id.clone(), std::mem::take(&mut self.password), self.mfa.clone());
+        self.spawn(move |api| match api.login(&l, &p, &m) {
+            Ok((t, u)) => Ev::LoggedIn(t, u),
+            Err(e) => Ev::LoginFailed(e.to_string()),
+        });
+    }
+
+    pub fn sign_in_with_token(&mut self) {
+        self.phase = Phase::SigningIn;
+        self.error = None;
+        let token = self.pat.trim().to_string();
+        self.spawn(move |api| {
+            let a = Api::new(&api.base, Some(token.clone()));
+            match a.me() {
+                Ok(u) => Ev::LoggedIn(token, u),
+                Err(ApiError::Unauthorized) => Ev::LoginFailed("That access token was not accepted.".into()),
+                Err(e) => Ev::LoginFailed(e.to_string()),
+            }
+        });
+    }
+
+    /// Sign in through the server's single sign-on in the system browser.
+    pub fn sign_in_sso(&mut self, path: &str) {
+        self.cancel_sso();
+        self.phase = Phase::SigningIn;
+        self.error = None;
+        let alive = Arc::new(AtomicBool::new(true));
+        self.sso_alive = Some(alive.clone());
+        let path = path.to_string();
+        self.spawn(move |api| match crate::sso::run(&api.base, &path, alive) {
+            Ok(token) => match Api::new(&api.base, Some(token.clone())).me() {
+                Ok(u) => Ev::LoggedIn(token, u),
+                Err(e) => Ev::LoginFailed(e.to_string()),
+            },
+            Err(e) => Ev::LoginFailed(e),
+        });
+    }
+
+    pub fn cancel_sso(&mut self) {
+        if let Some(a) = self.sso_alive.take() {
+            a.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn sso_waiting(&self) -> bool {
+        self.sso_alive.is_some() && self.phase == Phase::SigningIn
+    }
+
+    pub fn token(&self) -> Option<String> {
+        self.api.token.clone()
+    }
+
+    pub fn load(&mut self) {
+        self.phase = Phase::Loading;
+        self.spawn(|api| {
+            let run = || -> Result<Ev, ApiError> {
+                let me = api.me()?;
+                let teams = api.teams()?;
+                let mut seen = HashSet::new();
+                let mut channels = vec![];
+                let mut members = vec![];
+                for t in &teams {
+                    for c in api.channels(&t.id)? {
+                        if seen.insert(c.id.clone()) {
+                            channels.push(c);
+                        }
+                    }
+                    members.extend(api.members(&t.id)?);
+                }
+                let prefs = api.get::<Vec<Value>>("users/me/preferences").unwrap_or_default();
+                Ok(Ev::Loaded { me, teams, channels, members, prefs })
+            };
+            run().unwrap_or_else(err_ev)
+        });
+    }
+
+    pub fn sign_out(&mut self) {
+        self.stop_ws();
+        let api = self.api.clone();
+        std::thread::spawn(move || api.logout());
+        self.api.token = None;
+        self.phase = Phase::SignedOut;
+        self.channels.clear();
+        self.teams.clear();
+        self.posts.clear();
+    }
+
+    pub fn stop_ws(&mut self) {
+        if let Some(a) = self.ws_alive.take() {
+            a.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn start_ws(&mut self) {
+        self.stop_ws();
+        let alive = Arc::new(AtomicBool::new(true));
+        self.ws_alive = Some(alive.clone());
+        let (url, token, bus, sid) = (self.api.websocket_url(), self.token().unwrap_or_default(), self.bus.clone(), self.sid);
+        std::thread::spawn(move || websocket_loop(url, token, alive, bus, sid));
+    }
+
+    // ---------- derived data ----------
+
+    pub fn unread(&self, c: &Channel) -> bool {
+        self.members.get(&c.id).is_some_and(|m| c.total_msg_count > m.msg_count)
+    }
+    pub fn mentions(&self, c: &Channel) -> i64 {
+        self.members.get(&c.id).map_or(0, |m| m.mention_count)
+    }
+    /// Sum of channel mentions, as AppState does per server (index.js @284674).
+    pub fn total_mentions(&self) -> i64 {
+        self.channels.iter().map(|c| self.mentions(c)).sum()
+    }
+    pub fn any_unread(&self) -> bool {
+        self.channels.iter().any(|c| self.unread(c))
+    }
+    pub fn team_mentions(&self, team: &str) -> i64 {
+        self.channels.iter().filter(|c| c.team_id == team).map(|c| self.mentions(c)).sum()
+    }
+    pub fn team_unread(&self, team: &str) -> bool {
+        self.channels.iter().any(|c| c.team_id == team && self.unread(c))
+    }
+
+    pub fn user_name(&self, id: &str) -> String {
+        self.users.get(id).map(|u| u.username.clone()).unwrap_or_else(|| "someone".into())
+    }
+
+    pub fn channel_title(&self, c: &Channel) -> String {
+        if c.kind == "D" {
+            let other = c.name.split("__").find(|id| *id != self.me.id).unwrap_or(&self.me.id);
+            let n = self.user_name(other);
+            return if other == self.me.id { format!("{n} (you)") } else { n };
+        }
+        if c.display_name.is_empty() { c.name.clone() } else { c.display_name.clone() }
+    }
+
+    pub fn current_channel(&self) -> Option<&Channel> {
+        let id = self.channel.as_ref()?;
+        self.channels.iter().find(|c| &c.id == id)
+    }
+
+    fn want_users(&mut self, ids: impl IntoIterator<Item = String>) {
+        let need: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && !self.users.contains_key(id) && self.requested_users.insert(id.clone()))
+            .collect();
+        if need.is_empty() {
+            return;
+        }
+        self.spawn(move |api| api.users_by_ids(&need).map(Ev::Users).unwrap_or_else(err_ev));
+    }
+
+    // ---------- actions ----------
+
+    /// The channel viewed most recently (by the server's `last_viewed_at`, so a channel read in
+    /// the web or mobile app counts too), within a team or anywhere.
+    fn last_viewed(&self, team: Option<&str>) -> Option<String> {
+        self.channels
+            .iter()
+            .filter(|c| team.is_none_or(|t| c.team_id == t))
+            .filter_map(|c| self.members.get(&c.id).map(|m| (m.last_viewed_at, &c.id)))
+            .filter(|(at, _)| *at > 0)
+            .max()
+            .map(|(_, id)| id.clone())
+    }
+
+    pub fn select_team(&mut self, team: &str) {
+        self.team = Some(team.to_string());
+        // the channel last open in this team, else Town Square, as the original opens it
+        let saved = crate::config::LastOpen::get(&self.url).channels.get(team).cloned();
+        let first = saved.filter(|c| self.channels.iter().any(|x| &x.id == c)).or_else(|| {
+            self.channels
+                .iter()
+                .filter(|c| c.team_id == team && (c.kind == "O" || c.kind == "P"))
+                .min_by_key(|c| (c.name != "town-square", c.display_name.to_lowercase()))
+                .map(|c| c.id.clone())
+        });
+        if let Some(id) = first {
+            self.open_channel(&id);
+        }
+    }
+
+    pub fn open_channel(&mut self, id: &str) {
+        self.channel = Some(id.to_string());
+        if let Some(team) = &self.team {
+            crate::config::LastOpen::remember(&self.url, team, id);
+        }
+        self.thread = None;
+        let cid = id.to_string();
+        self.spawn(move |api| api.posts(&cid).map(|p| Ev::Posts(cid.clone(), p)).unwrap_or_else(err_ev));
+        self.mark_viewed(id);
+    }
+
+    pub fn mark_viewed(&mut self, id: &str) {
+        if let Some(m) = self.members.get_mut(id) {
+            m.last_viewed_at = chrono::Utc::now().timestamp_millis();
+        }
+        let total = self.channels.iter().find(|c| c.id == id).map(|c| c.total_msg_count);
+        if let (Some(m), Some(t)) = (self.members.get_mut(id), total) {
+            m.msg_count = t;
+            m.mention_count = 0;
+        }
+        // the web app reports every channel switch too
+        let cid = id.to_string();
+        self.spawn(move |api| api.view_channel(&cid).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+    }
+
+    pub fn open_thread(&mut self, root: &str) {
+        self.thread = Some(root.to_string());
+        self.thread_draft.clear();
+        let r = root.to_string();
+        self.spawn(move |api| api.thread(&r).map(|p| Ev::Thread(p)).unwrap_or_else(err_ev));
+    }
+
+    pub fn send(&mut self, channel: &str, text: &str, root: &str) {
+        let (c, t, r) = (channel.to_string(), text.trim().to_string(), root.to_string());
+        if t.is_empty() {
+            return;
+        }
+        self.spawn(move |api| api.create_post(&c, &t, &r).map(Ev::Sent).unwrap_or_else(err_ev));
+    }
+
+    pub fn download(&self, file_id: &str, name: &str, folder: &str) {
+        let (id, folder) = (file_id.to_string(), std::path::PathBuf::from(folder));
+        let name = std::path::Path::new(name).file_name().map(|n| n.to_owned()).unwrap_or_else(|| "download".into());
+        self.spawn(move |api| match api.download(&id) {
+            Ok(bytes) => {
+                let _ = std::fs::create_dir_all(&folder);
+                let path = folder.join(&name);
+                match std::fs::write(&path, bytes) {
+                    Ok(_) => Ev::Info(format!("Saved {}", path.display())),
+                    Err(e) => Ev::Error(format!("Could not save the file: {e}")),
+                }
+            }
+            Err(e) => err_ev(e),
+        });
+    }
+
+    /// Starts loading a picture once; it shows up in `images` when ready.
+    pub fn load_image(&mut self, key: &str) {
+        if self.images.contains_key(key) {
+            return;
+        }
+        self.images.insert(key.to_string(), Pic::Loading);
+        let key = key.to_string();
+        self.spawn(move |api| {
+            let img = api.image_bytes(&key).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
+                let i = i.thumbnail(960, 720).to_rgba8();
+                egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+            });
+            Ev::Image(key, img)
+        });
+    }
+
+    fn merge_prefs(&mut self, list: Vec<Value>) {
+        for p in list {
+            let (c, n, v) = (p["category"].as_str(), p["name"].as_str(), p["value"].as_str());
+            if let (Some(c), Some(n), Some(v)) = (c, n, v) {
+                self.prefs.insert(format!("{c}/{n}"), v.to_string());
+            }
+        }
+    }
+
+    pub fn pref(&self, category: &str, name: &str) -> Option<&str> {
+        self.prefs.get(&format!("{category}/{name}")).map(String::as_str)
+    }
+
+    /// Saves one of the user's Mattermost preferences (shared with the web and mobile apps).
+    pub fn set_pref(&mut self, category: &str, name: &str, value: &str) {
+        self.prefs.insert(format!("{category}/{name}"), value.to_string());
+        let body = json!([{"user_id": self.me.id, "category": category, "name": name, "value": value}]);
+        let me = self.me.id.clone();
+        self.spawn(move |api| {
+            let r = api.send_json(reqwest::Method::PUT, &format!("users/{me}/preferences"), &body);
+            r.map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev)
+        });
+    }
+
+    /// Follow or stop following a thread (Collapsed Reply Threads).
+    pub fn set_following(&mut self, post: &str, follow: bool) {
+        if let Some(p) = self.post_mut(post) {
+            p.is_following = Some(follow);
+        }
+        let path = format!("users/{}/teams/{}/threads/{post}/following", self.me.id, self.team.clone().unwrap_or_default());
+        self.spawn(move |api| {
+            let m = if follow { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+            api.send_json(m, &path, &json!({})).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev)
+        });
+    }
+
+    /// "Mark as Unread": the channel reads as unread from this message on.
+    pub fn mark_unread(&mut self, post: &str) {
+        let Some(cid) = self.find_post(post).map(|p| p.channel_id.clone()) else { return };
+        let path = format!("users/{}/posts/{post}/set_unread", self.me.id);
+        self.spawn(move |api| match api.send_json(reqwest::Method::POST, &path, &json!({})) {
+            Ok(v) => Ev::Unread(cid, v["msg_count"].as_i64().unwrap_or(0), v["mention_count"].as_i64().unwrap_or(0)),
+            Err(e) => err_ev(e),
+        });
+    }
+
+    pub fn is_saved(&self, post: &str) -> bool {
+        self.pref("flagged_post", post) == Some("true")
+    }
+
+    /// "Save Message" (the web app's saved messages, kept as `flagged_post` preferences).
+    pub fn set_saved(&mut self, post: &str, save: bool) {
+        if save {
+            self.set_pref("flagged_post", post, "true");
+            return;
+        }
+        self.prefs.remove(&format!("flagged_post/{post}"));
+        let body = json!([{"user_id": self.me.id, "category": "flagged_post", "name": post, "value": "true"}]);
+        let path = format!("users/{}/preferences/delete", self.me.id);
+        self.spawn(move |api| api.send_json(reqwest::Method::POST, &path, &body).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+    }
+
+    /// The user's theme for the current team (a team-specific one wins), if any.
+    pub fn theme(&self) -> Option<crate::theme::Theme> {
+        let team = self.team.clone().unwrap_or_default();
+        self.pref("theme", &team).or_else(|| self.pref("theme", "")).and_then(crate::theme::Theme::from_json)
+    }
+
+    /// Hide join/leave messages ("Enable Join/Leave Messages" off).
+    pub fn hide_join_leave(&self) -> bool {
+        self.pref("advanced_settings", "join_leave") == Some("false")
+    }
+
+    pub fn clock_24h(&self) -> bool {
+        self.pref("display_settings", "use_military_time") != Some("false")
+    }
+
+    pub fn find_post(&self, id: &str) -> Option<&Post> {
+        self.posts.values().flat_map(|v| v.iter()).find(|p| p.id == id)
+    }
+
+    fn post_mut(&mut self, id: &str) -> Option<&mut Post> {
+        self.posts.values_mut().flat_map(|v| v.iter_mut()).find(|p| p.id == id)
+    }
+
+    fn set_reaction(&mut self, r: Reaction, add: bool) {
+        if let Some(p) = self.post_mut(&r.post_id) {
+            let list = &mut p.metadata.reactions;
+            list.retain(|x| !(x.user_id == r.user_id && x.emoji_name == r.emoji_name));
+            if add {
+                list.push(r);
+            }
+        }
+    }
+
+    pub fn toggle_reaction(&mut self, post: &str, emoji: &str) {
+        let mine = self
+            .find_post(post)
+            .is_some_and(|p| p.metadata.reactions.iter().any(|r| r.user_id == self.me.id && r.emoji_name == emoji));
+        let r = Reaction { user_id: self.me.id.clone(), post_id: post.into(), emoji_name: emoji.into() };
+        self.set_reaction(r, !mine);
+        let (me, post, emoji) = (self.me.id.clone(), post.to_string(), emoji.to_string());
+        self.spawn(move |api| {
+            let res = if mine { api.unreact(&post, &emoji) } else { api.react(&me, &post, &emoji) };
+            res.map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev)
+        });
+    }
+
+    pub fn save_edit(&mut self) {
+        let Some((id, text)) = self.editing.take() else { return };
+        if text.trim().is_empty() {
+            self.deleting = Some(id);
+            return;
+        }
+        self.spawn(move |api| api.edit_post(&id, text.trim()).map(Ev::Sent).unwrap_or_else(err_ev));
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(id) = self.deleting.take() else { return };
+        let cid = self.find_post(&id).map(|p| p.channel_id.clone()).unwrap_or_default();
+        self.spawn(move |api| api.delete_post(&id).map(|_| Ev::Deleted(cid.clone(), id.clone())).unwrap_or_else(err_ev));
+    }
+
+    pub fn set_pinned(&mut self, id: &str, pin: bool) {
+        if let Some(p) = self.post_mut(id) {
+            p.is_pinned = pin;
+        }
+        let id = id.to_string();
+        self.spawn(move |api| api.pin(&id, pin).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev));
+    }
+
+    /// Link to a message, as the web app's "Copy Link": <server>/<team>/pl/<post id>.
+    pub fn permalink(&self, id: &str) -> String {
+        let team = self.teams.iter().find(|t| Some(&t.id) == self.team.as_ref()).map(|t| t.name.as_str()).unwrap_or("_redirect");
+        format!("{}/{team}/pl/{id}", self.api.base)
+    }
+
+    /// Profile card for a user id or @username.
+    pub fn show_profile(&mut self, key: &str, at: egui::Pos2) {
+        let key = key.trim_start_matches('@').to_string();
+        let id = self.user_by_key(&key).map(|u| u.id.clone());
+        let k = key.clone();
+        // always refresh: the card shows the latest status, time zone and email
+        self.spawn(move |api| {
+            let user = match id {
+                Some(id) => api.get::<User>(&format!("users/{id}")),
+                None => api.user_by_username(&k),
+            };
+            match user {
+                Ok(u) => {
+                    let st: Value = api.get(&format!("users/{}/status", u.id)).unwrap_or_default();
+                    let status = st["status"].as_str().unwrap_or("offline").to_string();
+                    Ev::Profile(u, status, st["last_activity_at"].as_i64().unwrap_or(0))
+                }
+                Err(e) => err_ev(e),
+            }
+        });
+        self.profile = Some((key, at));
+    }
+
+    pub fn user_by_key(&self, key: &str) -> Option<&User> {
+        self.users.get(key).or_else(|| self.users.values().find(|u| u.username == key))
+    }
+
+    /// Opens (or creates) the direct message channel with a user.
+    pub fn open_dm(&mut self, user_id: &str) {
+        self.profile = None;
+        let need = if user_id == self.me.id { 2 } else { 1 };
+        if let Some(c) = self.channels.iter().find(|c| c.kind == "D" && c.name.split("__").filter(|x| *x == user_id).count() >= need) {
+            let id = c.id.clone();
+            self.open_channel(&id);
+            return;
+        }
+        let (me, other) = (self.me.id.clone(), user_id.to_string());
+        self.spawn(move |api| api.direct_channel(&me, &other).map(Ev::DmReady).unwrap_or_else(err_ev));
+    }
+
+    /// `new_reply`: a reply that just arrived, so its root's reply count goes up.
+    fn add_post(&mut self, p: Post, new_reply: bool) {
+        let list = self.posts.entry(p.channel_id.clone()).or_default();
+        if let Some(old) = list.iter_mut().find(|x| x.id == p.id) {
+            *old = p;
+        } else {
+            let root = p.root_id.clone();
+            list.push(p);
+            list.sort_by_key(|x| x.create_at);
+            if let Some(r) = list.iter_mut().find(|x| x.id == root && new_reply) {
+                r.reply_count += 1;
+            }
+        }
+    }
+
+    /// Applies a background result. Returns a desktop notification to show, if any.
+    pub fn apply(&mut self, ev: Ev, focused_here: bool) -> Option<(String, String)> {
+        match ev {
+            Ev::LoggedIn(token, me) => {
+                self.sso_alive = None;
+                self.api.token = Some(token);
+                self.me = me;
+                self.expired = false;
+                self.password.clear();
+                self.pat.clear();
+                self.load();
+            }
+            Ev::LoginFailed(e) => {
+                self.sso_alive = None;
+                self.phase = Phase::SignedOut;
+                // empty = cancelled by the user
+                self.error = Some(e).filter(|e| !e.is_empty());
+            }
+            Ev::LoginOptions(sso, email) => {
+                self.sso = sso;
+                self.email_login = email;
+            }
+            Ev::Loaded { me, teams, channels, members, prefs } => {
+                self.merge_prefs(prefs);
+                self.me = me.clone();
+                self.users.insert(me.id.clone(), me);
+                self.teams = teams;
+                self.channels = channels;
+                self.members = members.into_iter().map(|m| (m.channel_id.clone(), m)).collect();
+                self.phase = Phase::Ready;
+                self.expired = false;
+                self.error = None;
+                let dm_users: Vec<String> = self
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == "D")
+                    .flat_map(|c| c.name.split("__").map(String::from).collect::<Vec<_>>())
+                    .collect();
+                self.want_users(dm_users);
+                // first load: the team and channel open when the app was last closed
+                if self.team.is_none() {
+                    let last = crate::config::LastOpen::get(&self.url);
+                    if self.teams.iter().any(|t| t.id == last.team) {
+                        self.channel = last.channels.get(&last.team).cloned().filter(|c| self.channels.iter().any(|x| &x.id == c));
+                        self.team = Some(last.team);
+                    }
+                }
+                // nothing saved yet (first start): the channel with the newest viewed messages
+                if self.team.is_none() {
+                    self.channel = self.last_viewed(None);
+                    self.team = self.current_channel().map(|c| c.team_id.clone()).filter(|t| !t.is_empty());
+                }
+                let team = self
+                    .team
+                    .clone()
+                    .filter(|t| self.teams.iter().any(|x| &x.id == t))
+                    .or_else(|| self.teams.first().map(|t| t.id.clone()));
+                if let Some(t) = team {
+                    match self.channel.clone().filter(|c| self.channels.iter().any(|x| &x.id == c)) {
+                        Some(c) => {
+                            self.team = Some(t);
+                            self.open_channel(&c);
+                        }
+                        None => self.select_team(&t),
+                    }
+                }
+                self.start_ws();
+            }
+            Ev::Users(us) => {
+                for u in us {
+                    self.users.insert(u.id.clone(), u);
+                }
+            }
+            Ev::Posts(cid, ps) => {
+                self.want_users(ps.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>());
+                if self.channel.as_deref() == Some(&cid) {
+                    self.pin_bottom_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                }
+                self.posts.insert(cid, ps);
+            }
+            Ev::Thread(ps) => {
+                self.want_users(ps.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>());
+                for p in ps {
+                    self.add_post(p, false);
+                }
+            }
+            Ev::Sent(p) => self.add_post(p, true),
+            Ev::Image(key, img) => {
+                let pic = match img {
+                    Some(i) => Pic::Ready(self.bus.ctx.load_texture(&key, i, egui::TextureOptions::LINEAR)),
+                    None => Pic::Failed,
+                };
+                self.images.insert(key, pic);
+            }
+            Ev::Unread(cid, msgs, mentions) => {
+                if let Some(m) = self.members.get_mut(&cid) {
+                    m.msg_count = msgs;
+                    m.mention_count = mentions;
+                }
+            }
+            Ev::Profile(u, status, last) => {
+                self.statuses.insert(u.id.clone(), (status, last));
+                self.users.insert(u.id.clone(), u);
+            }
+            Ev::DmReady(c) => {
+                let id = c.id.clone();
+                if !self.channels.iter().any(|x| x.id == id) {
+                    self.members.insert(id.clone(), Member { channel_id: id.clone(), msg_count: c.total_msg_count, mention_count: 0, last_viewed_at: 0 });
+                    self.channels.push(c);
+                }
+                self.open_channel(&id);
+            }
+            Ev::Deleted(cid, id) => {
+                if let Some(list) = self.posts.get_mut(&cid) {
+                    list.retain(|x| x.id != id && x.root_id != id);
+                }
+                if self.thread.as_deref() == Some(&id) {
+                    self.thread = None;
+                }
+            }
+            Ev::WsUp(up) => self.ws_up = up,
+            Ev::Expired => {
+                self.expired = true;
+                self.stop_ws();
+                self.phase = Phase::SignedOut;
+                self.error = Some("Session Expired: Please sign in to continue receiving notifications.".into());
+            }
+            Ev::Error(e) => {
+                if self.phase == Phase::Loading {
+                    self.phase = Phase::SignedOut;
+                }
+                self.error = Some(e);
+            }
+            Ev::Info(_) => {}
+            Ev::Ws(v) => return self.apply_ws(v, focused_here),
+        }
+        None
+    }
+
+    fn apply_ws(&mut self, v: Value, focused_here: bool) -> Option<(String, String)> {
+        let event = v["event"].as_str().unwrap_or_default();
+        let data = &v["data"];
+        let post_of = |d: &Value| d["post"].as_str().and_then(|s| serde_json::from_str::<Post>(s).ok());
+        match event {
+            "posted" => {
+                let p = post_of(data)?;
+                let cid = p.channel_id.clone();
+                let mine = p.user_id == self.me.id;
+                self.want_users([p.user_id.clone()]);
+                let sender = data["sender_name"].as_str().unwrap_or_default().trim_start_matches('@').to_string();
+                let text = p.message.clone();
+                self.add_post(p, true);
+                if let Some(c) = self.channels.iter_mut().find(|c| c.id == cid) {
+                    c.total_msg_count += 1;
+                } else {
+                    // a new channel or DM appeared: refresh the lists
+                    self.load();
+                    return None;
+                }
+                let viewing = focused_here && self.channel.as_deref() == Some(&cid);
+                if mine || viewing {
+                    if let Some(m) = self.members.get_mut(&cid) {
+                        m.msg_count += 1;
+                    }
+                    if viewing && !mine {
+                        self.mark_viewed(&cid);
+                    }
+                    return None;
+                }
+                let kind = data["channel_type"].as_str().unwrap_or_default();
+                let mentioned = data["mentions"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                    .is_some_and(|m| m.contains(&self.me.id));
+                if mentioned || kind == "D" {
+                    if let Some(m) = self.members.get_mut(&cid) {
+                        m.mention_count += 1;
+                    }
+                    let title = match kind {
+                        "D" => sender.clone(),
+                        _ => data["channel_display_name"].as_str().unwrap_or_default().to_string(),
+                    };
+                    let body = if kind == "D" { text } else { format!("@{sender}: {text}") };
+                    return Some((title, body));
+                }
+            }
+            "post_edited" => {
+                if let Some(p) = post_of(data) {
+                    self.add_post(p, false);
+                }
+            }
+            "reaction_added" | "reaction_removed" => {
+                if let Some(r) = data["reaction"].as_str().and_then(|s| serde_json::from_str::<Reaction>(s).ok()) {
+                    self.set_reaction(r, event == "reaction_added");
+                }
+            }
+            "post_deleted" => {
+                if let Some(p) = post_of(data) {
+                    if let Some(list) = self.posts.get_mut(&p.channel_id) {
+                        list.retain(|x| x.id != p.id);
+                    }
+                }
+            }
+            "preferences_changed" | "preferences_deleted" => {
+                if let Some(list) = data["preferences"].as_str().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()) {
+                    if event == "preferences_changed" {
+                        self.merge_prefs(list);
+                    } else {
+                        for p in list {
+                            self.prefs.remove(&format!("{}/{}", p["category"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")));
+                        }
+                    }
+                }
+            }
+            "channel_viewed" => {
+                if let Some(cid) = data["channel_id"].as_str() {
+                    let total = self.channels.iter().find(|c| c.id == cid).map(|c| c.total_msg_count);
+                    if let (Some(m), Some(t)) = (self.members.get_mut(cid), total) {
+                        m.msg_count = t;
+                        m.mention_count = 0;
+                    }
+                }
+            }
+            "added_to_team" | "leave_team" | "user_added" | "user_removed" | "channel_created" | "direct_added" | "group_added" | "channel_deleted" => {
+                self.load();
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel_sso();
+        self.stop_ws();
+    }
+}
+
+fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, sid: u64) {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::{Message, stream::MaybeTlsStream};
+    let seq = Mutex::new(1u64);
+    while alive.load(Ordering::Relaxed) {
+        let Ok(mut req) = url.as_str().into_client_request() else { return };
+        if let Ok(h) = format!("Bearer {token}").parse() {
+            req.headers_mut().insert("Authorization", h);
+        }
+        match tungstenite::connect(req) {
+            Ok((mut ws, _)) => {
+                let timeout = Some(Duration::from_secs(5));
+                match ws.get_mut() {
+                    MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(timeout);
+                    }
+                    MaybeTlsStream::Rustls(s) => {
+                        let _ = s.get_mut().set_read_timeout(timeout);
+                    }
+                    _ => {}
+                }
+                let mut n = seq.lock().unwrap();
+                let auth = json!({"seq": *n, "action": "authentication_challenge", "data": {"token": token}});
+                *n += 1;
+                drop(n);
+                let _ = ws.send(Message::text(auth.to_string()));
+                bus.send(sid, Ev::WsUp(true));
+                while alive.load(Ordering::Relaxed) {
+                    match ws.read() {
+                        Ok(Message::Text(t)) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                                if v.get("event").is_some() {
+                                    bus.send(sid, Ev::Ws(v));
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(e))
+                            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = ws.close(None);
+                bus.send(sid, Ev::WsUp(false));
+            }
+            Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
+                bus.send(sid, Ev::Expired);
+                return;
+            }
+            Err(_) => {}
+        }
+        for _ in 0..10 {
+            if !alive.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}

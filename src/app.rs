@@ -1,0 +1,1990 @@
+//! Window, layout and drawing.
+use crate::api::{self, Post, Validation};
+use crate::config::{Config, ServerEntry, Sessions};
+use crate::session::{Bus, Msg, Phase, Session};
+use eframe::egui::{self, Color32, CornerRadius, Id, Key, Margin, RichText, Stroke, Vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const APP_NAME: &str = "Native Chat";
+
+use crate::theme::th;
+const WARN: Color32 = Color32::from_rgb(0xcc, 0x8f, 0x00);
+
+fn faded(c: Color32, a: f32) -> Color32 {
+    c.gamma_multiply(a)
+}
+
+#[derive(Default)]
+struct ServerForm {
+    editing: Option<usize>,
+    url: String,
+    name: String,
+    checking: bool,
+    result: Option<Validation>,
+    name_error: Option<&'static str>,
+    submit_after_check: bool,
+    pending: Arc<Mutex<Option<Validation>>>,
+}
+
+enum Action {
+    Team(String),
+    Channel(String),
+    Thread(String),
+    CloseThread,
+    Send(String, String, String),
+    Download(String, String),
+    Profile(String, egui::Pos2),
+    React(String, String),
+    Hover(String),
+    LoadImage(String),
+    Unpin,
+    Edit(String),
+    Delete(String),
+    Pin(String, bool),
+    Follow(String, bool),
+    MarkUnread(String),
+    Save(String, bool),
+}
+
+pub struct App {
+    cfg: Config,
+    tokens: Sessions,
+    sessions: Vec<Session>,
+    next_sid: u64,
+    bus: Bus,
+    rx: Receiver<Msg>,
+    form: Option<ServerForm>,
+    welcome_form: ServerForm,
+    remove_confirm: Option<usize>,
+    settings_open: bool,
+    settings_tab: usize,
+    settings_edit: Option<&'static str>,
+    toasts: Vec<(String, Instant, bool)>,
+    title: String,
+    badge: crate::badge::Badge,
+    shot_path: Option<String>,
+    frames: u32,
+    shot_done: Arc<AtomicBool>,
+    shot_requested: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, shot_path: Option<String>) -> App {
+        cfg.normalize();
+        let (tx, rx) = channel();
+        let bus = Bus { tx, ctx: cc.egui_ctx.clone() };
+        let tokens = Sessions::load();
+        let mut app = App {
+            cfg,
+            tokens,
+            sessions: vec![],
+            next_sid: 1,
+            bus,
+            rx,
+            form: None,
+            welcome_form: ServerForm::default(),
+            remove_confirm: None,
+            settings_open: false,
+            settings_tab: 0,
+            settings_edit: None,
+            toasts: vec![],
+            title: String::new(),
+            badge: crate::badge::Badge::new(),
+            shot_path,
+            frames: 0,
+            shot_done: Arc::new(AtomicBool::new(false)),
+            shot_requested: false,
+        };
+        let urls: Vec<String> = app.cfg.servers.iter().map(|s| s.url.clone()).collect();
+        for u in urls {
+            let s = app.make_session(&u);
+            app.sessions.push(s);
+        }
+        crate::markdown::install_fonts(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::install_url_handler();
+            // notifications show under the bundle's name (see build-macos.sh)
+            let _ = notify_rust::set_application(crate::badge::MAC_BUNDLE_ID);
+        }
+        app.apply_theme(&cc.egui_ctx);
+        app
+    }
+
+    fn make_session(&mut self, url: &str) -> Session {
+        let sid = self.next_sid;
+        self.next_sid += 1;
+        Session::new(sid, url, self.tokens.tokens.get(url).cloned(), self.bus.clone())
+    }
+
+    /// egui's look from the current Mattermost theme (`th()`).
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let t = th();
+        let dark = t.is_dark();
+        let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        let mix = |a: Color32, k: f32| a.lerp_to_gamma(t.center_text, k);
+        v.panel_fill = t.center_bg;
+        v.window_fill = mix(t.center_bg, 0.04);
+        v.faint_bg_color = mix(t.center_bg, 0.06);
+        v.extreme_bg_color = mix(t.center_bg, if dark { 0.05 } else { 0.03 });
+        v.code_bg_color = mix(t.center_bg, 0.08);
+        v.override_text_color = Some(t.center_text);
+        v.hyperlink_color = t.link;
+        v.selection.bg_fill = t.button_bg.gamma_multiply(0.5);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, mix(t.center_bg, 0.16));
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, mix(t.center_bg, 0.16));
+        v.widgets.inactive.weak_bg_fill = mix(t.center_bg, 0.08);
+        v.widgets.inactive.bg_fill = mix(t.center_bg, 0.08);
+        v.widgets.hovered.weak_bg_fill = mix(t.center_bg, 0.14);
+        v.widgets.hovered.bg_fill = mix(t.center_bg, 0.14);
+        v.widgets.active.weak_bg_fill = mix(t.center_bg, 0.2);
+        v.widgets.open.weak_bg_fill = mix(t.center_bg, 0.14);
+        ctx.set_visuals(v);
+        ctx.global_style_mut(|s| {
+            s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+            s.spacing.button_padding = Vec2::new(10.0, 5.0);
+            use egui::{FontFamily, FontId, TextStyle};
+            s.text_styles = [
+                (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+                (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+                (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+                (TextStyle::Heading, FontId::new(20.0, crate::markdown::bold())),
+                (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+            ]
+            .into();
+        });
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toasts.push((text.into(), Instant::now(), error));
+    }
+
+    fn active(&self) -> usize {
+        self.cfg.last_active_server.min(self.sessions.len().saturating_sub(1))
+    }
+
+    fn process_events(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let active = self.active();
+        while let Ok(Msg { sid, ev }) = self.rx.try_recv() {
+            let Some(i) = self.sessions.iter().position(|s| s.sid == sid) else { continue };
+            let note = match &ev {
+                crate::session::Ev::Info(t) if !t.is_empty() => Some((t.clone(), false)),
+                crate::session::Ev::Error(e) if self.sessions[i].phase == Phase::Ready => Some((e.clone(), true)),
+                _ => None,
+            };
+            let expired = matches!(ev, crate::session::Ev::Expired);
+            let logged_in = matches!(ev, crate::session::Ev::LoggedIn(..));
+            let s = &mut self.sessions[i];
+            let notify = s.apply(ev, focused && i == active);
+            if logged_in || expired {
+                match (expired, s.token()) {
+                    (false, Some(t)) => self.tokens.tokens.insert(s.url.clone(), t),
+                    _ => self.tokens.tokens.remove(&s.url),
+                };
+                self.tokens.save();
+            }
+            if let Some((t, e)) = note {
+                self.toast(t, e);
+            }
+            if let Some((title, body)) = notify {
+                // "{serverName}: {title}" as in the original (index.js @1534200)
+                let summary = format!("{}: {}", self.cfg.servers.get(i).map(|s| s.name.as_str()).unwrap_or(""), title);
+                std::thread::spawn(move || {
+                    let _ = notify_rust::Notification::new().appname(APP_NAME).summary(&summary).body(&body).show();
+                });
+            }
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        // Linux badge = mentions + 1 when a session expired (index.js @1605503)
+        let mentions: i64 = self.sessions.iter().map(|s| s.total_mentions()).sum();
+        let expired = self.sessions.iter().any(|s| s.expired) as i64;
+        let count = mentions + expired;
+        let base = match self.sessions.get(self.active()) {
+            Some(s) if s.phase == Phase::Ready => match s.current_channel() {
+                Some(c) => format!("{} - {}", s.channel_title(c), self.cfg.servers[self.active()].name),
+                None => self.cfg.servers[self.active()].name.clone(),
+            },
+            _ => APP_NAME.to_string(),
+        };
+        let t = if self.cfg.show_unread_badge && count > 0 { format!("({count}) {base}") } else { base };
+        self.badge.set(if self.cfg.show_unread_badge { count } else { 0 });
+        if t != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
+            self.title = t;
+        }
+    }
+
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot_path.clone() else { return };
+        ctx.request_repaint();
+        self.frames += 1;
+        if self.shot_done.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.frames >= 120 && !self.shot_requested {
+            self.shot_requested = true;
+            let done = self.shot_done.clone();
+            let c2 = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let [w, h] = img.size;
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+                if let Some(dir) = std::path::Path::new(&path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                    eprintln!("could not save screenshot: {e}");
+                }
+                done.store(true, Ordering::Relaxed);
+                c2.request_repaint();
+            });
+        }
+    }
+
+    // ---------- servers ----------
+
+    fn add_server(&mut self, name: String, url: String) {
+        let order = self.cfg.servers.len() as u32;
+        self.cfg.servers.push(ServerEntry { name, url: url.clone(), order, is_predefined: false });
+        let s = self.make_session(&url);
+        self.sessions.push(s);
+        self.cfg.last_active_server = self.sessions.len() - 1;
+        self.cfg.normalize();
+        self.cfg.save();
+    }
+
+    fn edit_server(&mut self, i: usize, name: String, url: String) {
+        let url_changed = self.cfg.servers[i].url != url;
+        self.cfg.servers[i].name = name;
+        if url_changed {
+            self.tokens.tokens.remove(&self.cfg.servers[i].url);
+            self.tokens.save();
+            self.cfg.servers[i].url = url.clone();
+            self.sessions[i] = self.make_session(&url);
+        }
+        self.cfg.save();
+    }
+
+    fn remove_server(&mut self, i: usize) {
+        let entry = self.cfg.servers.remove(i);
+        self.sessions.remove(i);
+        if self.tokens.tokens.remove(&entry.url).is_some() {
+            self.tokens.save();
+        }
+        if self.cfg.last_active_server >= i && self.cfg.last_active_server > 0 {
+            self.cfg.last_active_server -= 1;
+        }
+        self.cfg.normalize();
+        self.cfg.save();
+    }
+
+    /// Draws the URL + name fields and runs the check. Returns Some((name, url)) once it may be saved.
+    fn server_form_ui(ui: &mut egui::Ui, f: &mut ServerForm, servers: &[ServerEntry], submit_label: &str) -> Option<(String, String)> {
+        if let Some(v) = f.pending.lock().unwrap().take() {
+            f.checking = false;
+            if f.name.trim().is_empty() && !v.suggested_name.is_empty() {
+                f.name = v.suggested_name.clone();
+            }
+            f.result = Some(v);
+        }
+        ui.label(RichText::new("Server URL").strong().family(crate::markdown::bold()));
+        let r = ui.add(egui::TextEdit::singleline(&mut f.url).hint_text("https://chat.example.com").desired_width(f32::INFINITY));
+        if r.changed() {
+            f.result = None;
+        }
+        ui.label(RichText::new("The URL of your server. Must start with http:// or https://.").small().weak());
+        ui.add_space(6.0);
+        ui.label(RichText::new("Server display name").strong().family(crate::markdown::bold()));
+        let n = ui.add(egui::TextEdit::singleline(&mut f.name).hint_text("Server name").desired_width(f32::INFINITY));
+        if n.changed() {
+            f.name_error = None;
+        }
+        ui.label(RichText::new("The name of the server displayed on the server bar.").small().weak());
+        if let Some(e) = f.name_error {
+            ui.colored_label(th().error, e);
+        }
+        if let Some(v) = &f.result {
+            let color = if v.is_error() { th().error } else if v.status == api::Status::Ok { th().online } else { WARN };
+            ui.colored_label(color, &v.message);
+        }
+        ui.add_space(8.0);
+        let mut out = None;
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        ui.horizontal(|ui| {
+            if f.checking {
+                ui.spinner();
+                ui.label("Checking the server…");
+                return;
+            }
+            let go = ui.add(egui::Button::new(RichText::new(submit_label).color(Color32::WHITE)).fill(th().button_bg)).clicked()
+                || (enter && (r.lost_focus() || n.lost_focus()));
+            let not_mm = f.result.as_ref().is_some_and(|v| v.status == api::Status::NotMattermost);
+            if not_mm && ui.button("Add anyway").clicked() {
+                if let Some(u) = api::normalize_url(&f.url) {
+                    let name = if f.name.trim().is_empty() { u.host_str().unwrap_or("server").to_string() } else { f.name.trim().to_string() };
+                    out = Some((name, u.as_str().trim_end_matches('/').to_string()));
+                }
+            }
+            if go {
+                // fresh, saveable result for this exact URL → save it
+                if let Some(v) = f.result.as_ref().filter(|v| v.can_save()) {
+                    match api::check_name(&f.name, servers, f.editing) {
+                        Some(e) => f.name_error = Some(e),
+                        None => out = Some((f.name.trim().to_string(), v.url.clone())),
+                    }
+                    return;
+                }
+                if !f.name.trim().is_empty() {
+                    if let Some(e) = api::check_name(&f.name, servers, f.editing) {
+                        f.name_error = Some(e);
+                        return;
+                    }
+                }
+                match api::check_local(&f.url, servers, f.editing) {
+                    Err(v) => f.result = Some(v),
+                    Ok(_) => {
+                        f.checking = true;
+                        f.submit_after_check = true;
+                        let (url, list, editing, slot, ctx) =
+                            (f.url.clone(), servers.to_vec(), f.editing, f.pending.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let v = api::validate(&url, &list, editing);
+                            *slot.lock().unwrap() = Some(v);
+                            ctx.request_repaint();
+                        });
+                    }
+                }
+            }
+        });
+        // the check the user started passed → save at once
+        if out.is_none() && !f.checking && f.submit_after_check {
+            f.submit_after_check = false;
+            if let Some(v) = f.result.as_ref().filter(|v| v.can_save()) {
+                match api::check_name(&f.name, servers, f.editing) {
+                    Some(e) => f.name_error = Some(e),
+                    None => out = Some((f.name.trim().to_string(), v.url.clone())),
+                }
+            }
+        }
+        out
+    }
+
+    // ---------- top bar ----------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let active = self.active();
+        let (_, fg) = shell_colors(self.cfg.dark_mode);
+        ui.horizontal_centered(|ui| {
+            ui.add_space(4.0);
+            let label = self.cfg.servers.get(active).map(|s| s.name.clone()).unwrap_or_else(|| APP_NAME.into());
+            let total_other: i64 =
+                self.sessions.iter().enumerate().filter(|(i, _)| *i != active).map(|(_, s)| s.total_mentions()).sum();
+            let any_other_unread = self.sessions.iter().enumerate().any(|(i, s)| i != active && s.any_unread());
+            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = faded(fg, 0.08);
+            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = faded(fg, 0.12);
+            ui.style_mut().visuals.widgets.open.weak_bg_fill = faded(fg, 0.12);
+            let btn = RichText::new(format!("☰  {label}  ▾")).color(fg).strong().family(crate::markdown::bold());
+            ui.menu_button(btn, |ui| {
+                ui.set_min_width(260.0);
+                ui.label(RichText::new("SERVERS").small().weak());
+                let mut pick = None;
+                let mut edit = None;
+                let mut remove = None;
+                for (i, s) in self.cfg.servers.iter().enumerate() {
+                    let sess = &self.sessions[i];
+                    ui.horizontal(|ui| {
+                        let m = sess.total_mentions();
+                        let mut text = RichText::new(&s.name);
+                        if i == active || sess.any_unread() {
+                            text = text.strong().family(crate::markdown::bold());
+                        }
+                        if ui.selectable_label(i == active, text).clicked() {
+                            pick = Some(i);
+                        }
+                        if m > 0 {
+                            pill(ui, m);
+                        } else if sess.expired {
+                            ui.colored_label(th().error, "!");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("🗑").on_hover_text("Remove server").clicked() {
+                                remove = Some(i);
+                            }
+                            if ui.small_button("✏").on_hover_text("Edit server").clicked() {
+                                edit = Some(i);
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                if ui.button("+  Add a server").clicked() {
+                    self.form = Some(ServerForm::default());
+                    ui.close();
+                }
+                if let Some(s) = self.sessions.get_mut(active) {
+                    if s.phase == Phase::Ready && ui.button("Sign out of this server").clicked() {
+                        s.sign_out();
+                        let url = s.url.clone();
+                        self.tokens.tokens.remove(&url);
+                        self.tokens.save();
+                        ui.close();
+                    }
+                }
+                if let Some(i) = pick {
+                    self.cfg.last_active_server = i;
+                    self.cfg.save();
+                    ui.close();
+                }
+                if let Some(i) = edit {
+                    let s = &self.cfg.servers[i];
+                    self.form = Some(ServerForm { editing: Some(i), url: s.url.clone(), name: s.name.clone(), ..Default::default() });
+                    ui.close();
+                }
+                if let Some(i) = remove {
+                    self.remove_confirm = Some(i);
+                    ui.close();
+                }
+            });
+            if let Some(s) = self.sessions.get(active).filter(|s| s.phase == Phase::Ready) {
+                if let Some(c) = s.current_channel() {
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(if self.cfg.dark_mode { Color32::from_rgb(0x3a, 0x3b, 0x3f) } else { Color32::WHITE })
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(16, 6))
+                        .show(ui, |ui| ui.label(RichText::new(s.channel_title(c)).color(fg)));
+                }
+            }
+            if total_other > 0 {
+                pill(ui, total_other).on_hover_text(format!("You have unread mentions ({total_other})"));
+            } else if any_other_unread {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, th().button_bg);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                if gear_button(ui, fg).on_hover_text("Settings").clicked() {
+                    self.settings_open = true;
+                }
+                if let Some(s) = self.sessions.get(active) {
+                    if s.phase == Phase::Ready {
+                        let (txt, col) = if s.ws_up { ("Connected", th().online) } else { ("Reconnecting…", WARN) };
+                        ui.label(RichText::new(txt).small().color(faded(fg, 0.7)));
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, col);
+                    }
+                }
+            });
+        });
+    }
+
+    // ---------- screens ----------
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let mut add = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.18).max(20.0));
+            logo(ui, 56.0);
+            ui.add_space(12.0);
+            ui.heading(RichText::new("Let's connect to a server").size(28.0).strong().family(crate::markdown::bold()));
+            ui.label(RichText::new("Set up your first server to connect to your team's communication hub.").weak());
+            ui.add_space(18.0);
+            card(ui, 420.0, |ui| {
+                add = Self::server_form_ui(ui, &mut self.welcome_form, &self.cfg.servers, "Connect");
+            });
+        });
+        if let Some((n, u)) = add {
+            self.welcome_form = ServerForm::default();
+            self.add_server(n, u);
+        }
+    }
+
+    fn sign_in(ui: &mut egui::Ui, s: &mut Session, name: &str) {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.12).max(16.0));
+            logo(ui, 44.0);
+            ui.add_space(8.0);
+            ui.heading(RichText::new(format!("Log in to {name}")).size(24.0).strong().family(crate::markdown::bold()));
+            ui.label(RichText::new(&s.url).weak());
+            ui.add_space(14.0);
+            card(ui, 380.0, |ui| {
+                if let Some(e) = &s.error {
+                    ui.colored_label(th().error, e);
+                    ui.add_space(4.0);
+                }
+                let busy = s.phase == Phase::SigningIn;
+                ui.add_enabled_ui(!busy, |ui| {
+                    for (label, path) in s.sso.clone() {
+                        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(format!("Sign in with {label}")).strong().family(crate::markdown::bold()))).on_hover_text("Opens your web browser").clicked() {
+                            s.sign_in_sso(&path);
+                        }
+                    }
+                    if !s.sso.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("or").weak());
+                    }
+                    let hint = if s.email_login { "Email or Username" } else { "Username" };
+                    ui.add(egui::TextEdit::singleline(&mut s.login_id).hint_text(hint).desired_width(f32::INFINITY));
+                    let p = ui.add(egui::TextEdit::singleline(&mut s.password).password(true).hint_text("Password").desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::singleline(&mut s.mfa).hint_text("MFA token (only if turned on)").desired_width(f32::INFINITY));
+                    ui.add_space(4.0);
+                    let go = ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new("Log in").color(Color32::WHITE).strong().family(crate::markdown::bold())).fill(th().button_bg)).clicked()
+                        || (p.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    if go && !s.login_id.trim().is_empty() && !s.password.is_empty() {
+                        s.sign_in();
+                    }
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Use a personal access token").show(ui, |ui| {
+                        ui.label(RichText::new("If other sign-in doesn't work: create a token under Profile → Security, then paste it here.").small().weak());
+                        ui.add(egui::TextEdit::singleline(&mut s.pat).password(true).hint_text("Access token").desired_width(f32::INFINITY));
+                        if ui.button("Log in with token").clicked() && !s.pat.trim().is_empty() {
+                            s.sign_in_with_token();
+                        }
+                    });
+                });
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if s.sso_waiting() { "Finish signing in in your browser…" } else { "Signing in…" });
+                    });
+                    if s.sso_waiting() && ui.button("Cancel").clicked() {
+                        s.cancel_sso();
+                    }
+                }
+            });
+        });
+    }
+
+    fn chat(&mut self, ui: &mut egui::Ui) {
+        let active = self.active();
+        let download_dir = self.cfg.download_location.clone();
+        let s = &mut self.sessions[active];
+        let mut actions: Vec<Action> = vec![];
+
+        // team bar, only with more than one team (as in the web app)
+        if s.teams.len() > 1 {
+        egui::Panel::left("teams")
+            .exact_size(64.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(th().team_bar).inner_margin(Margin::symmetric(12, 12)))
+            .show(ui, |ui| {
+                for t in &s.teams {
+                    let selected = s.team.as_deref() == Some(&t.id);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(rect, CornerRadius::same(8), if selected { Color32::WHITE } else { faded(Color32::WHITE, 0.16) });
+                    if selected {
+                        p.rect_stroke(rect.expand(3.0), CornerRadius::same(10), Stroke::new(2.0, faded(Color32::WHITE, 0.6)), egui::StrokeKind::Outside);
+                    }
+                    p.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initials(&t.display_name),
+                        egui::FontId::proportional(16.0),
+                        if selected { th().sidebar_bg } else { Color32::WHITE },
+                    );
+                    let m = s.team_mentions(&t.id);
+                    if m > 0 {
+                        let c = rect.right_top() + Vec2::new(-2.0, 2.0);
+                        p.circle_filled(c, 8.0, th().error);
+                        p.text(c, egui::Align2::CENTER_CENTER, m.min(99).to_string(), egui::FontId::proportional(10.0), Color32::WHITE);
+                    } else if !selected && s.team_unread(&t.id) {
+                        p.circle_filled(rect.left_center() + Vec2::new(-8.0, 0.0), 3.0, Color32::WHITE);
+                    }
+                    if resp.on_hover_text(&t.display_name).clicked() {
+                        actions.push(Action::Team(t.id.clone()));
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        }
+
+        // channel sidebar
+        egui::Panel::left("channels")
+            .default_size(240.0)
+            .size_range(180.0..=400.0)
+            .frame(egui::Frame::new().fill(th().sidebar_bg))
+            .show(ui, |ui| {
+                let team_name = s.teams.iter().find(|t| Some(&t.id) == s.team.as_ref()).map(|t| t.display_name.clone()).unwrap_or_default();
+                egui::Frame::new().fill(th().sidebar_bg).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(format!("{team_name} ▾")).color(th().sidebar_header_text).family(crate::markdown::bold()).size(18.0))
+                        .on_hover_text(format!("Signed in as @{}", s.me.username));
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(8.0);
+                    let team = s.team.clone().unwrap_or_default();
+                    let mut chans: Vec<_> = s.channels.iter().filter(|c| (c.kind == "O" || c.kind == "P") && c.team_id == team).collect();
+                    chans.sort_by_key(|c| s.channel_title(c).to_lowercase());
+                    let mut dms: Vec<_> = s.channels.iter().filter(|c| c.kind == "D" || c.kind == "G").collect();
+                    dms.sort_by_key(|c| std::cmp::Reverse(c.last_post_at));
+                    // "Number of direct messages to show" (Sidebar settings), 40 by default
+                    dms.truncate(s.pref("sidebar_settings", "limit_visible_dms_gms").and_then(|v| v.parse().ok()).unwrap_or(40));
+                    for (title, list) in [("CHANNELS", chans), ("DIRECT MESSAGES", dms)] {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(format!("▾ {title}")).size(12.0).family(crate::markdown::bold()).color(faded(th().sidebar_text, 0.64)));
+                        });
+                        for c in list {
+                            let icon = match c.kind.as_str() {
+                                "O" => RowIcon::Public,
+                                "P" => RowIcon::Private,
+                                "G" => RowIcon::Group(c.display_name.split(',').count()),
+                                _ => RowIcon::User(c.name.split("__").find(|id| *id != s.me.id).unwrap_or(&s.me.id).to_string()),
+                            };
+                            let selected = s.channel.as_deref() == Some(&c.id);
+                            let unread = s.unread(c);
+                            let m = s.mentions(c);
+                            if sidebar_row(ui, s, icon, &s.channel_title(c), selected, unread, m, &mut actions) {
+                                actions.push(Action::Channel(c.id.clone()));
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
+                });
+            });
+
+        // thread pane
+        if let Some(root) = s.thread.clone() {
+            egui::Panel::right("thread").default_size(380.0).size_range(280.0..=600.0).show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Thread").strong().family(crate::markdown::bold()).size(16.0));
+                    if let Some(c) = s.current_channel() {
+                        ui.label(RichText::new(s.channel_title(c)).weak());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("✕").size(16.0)).frame(false)).on_hover_text("Close").clicked() {
+                            actions.push(Action::CloseThread);
+                        }
+                    });
+                });
+                ui.separator();
+                let cid = s.channel.clone().unwrap_or_default();
+                let posts: Vec<&Post> = s.posts.get(&cid).map(|v| v.iter().filter(|p| p.id == root || p.root_id == root).collect()).unwrap_or_default();
+                let ctrl = ctrl_send(s, &s.thread_draft);
+                egui::Panel::bottom("thread_composer").show(ui, |ui| {
+                    ui.add_space(6.0);
+                    if composer(ui, "thread_box", &mut s.thread_draft, "Reply to this thread...", ctrl) {
+                        actions.push(Action::Send(cid.clone(), std::mem::take(&mut s.thread_draft), root.clone()));
+                    }
+                    ui.add_space(6.0);
+                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    post_list(ui, s, &posts, false, &mut actions);
+                });
+            });
+        }
+
+        let Some(cid) = s.channel.clone() else {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a channel on the left.").weak()));
+            });
+            apply_actions(s, actions, &download_dir);
+            post_dialogs(ui.ctx(), s);
+            return;
+        };
+        let (title, header, kind, other) = s
+            .current_channel()
+            .map(|c| (s.channel_title(c), c.header.clone(), c.kind.clone(), c.name.split("__").find(|id| *id != s.me.id).unwrap_or(&s.me.id).to_string()))
+            .unwrap_or_default();
+
+        egui::Panel::top("channel_header").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                match kind.as_str() {
+                    "D" => {
+                        avatar(ui, s, &other, 26.0, &mut actions);
+                    }
+                    "O" | "P" => {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                        paint_channel_icon(ui.painter(), r.center(), kind == "P", faded(th().center_text, 0.64));
+                    }
+                    _ => {}
+                }
+                ui.label(RichText::new(&title).strong().family(crate::markdown::bold()).size(17.0));
+                if !header.is_empty() {
+                    ui.separator();
+                    ui.add(egui::Label::new(RichText::new(header.replace('\n', " ")).weak()).truncate());
+                }
+            });
+        });
+        egui::Panel::bottom("composer").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
+            let ctrl = ctrl_send(s, s.drafts.get(&cid).map(String::as_str).unwrap_or(""));
+            let draft = s.drafts.entry(cid.clone()).or_default();
+            if composer(ui, "main_box", draft, &format!("Write to {title}"), ctrl) {
+                actions.push(Action::Send(cid.clone(), std::mem::take(draft), String::new()));
+            }
+        });
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
+            let posts: Vec<&Post> = s.posts.get(&cid).map(|v| v.iter().collect()).unwrap_or_default();
+            if !s.posts.contains_key(&cid) {
+                ui.centered_and_justified(|ui| ui.spinner());
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(&cid).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                if posts.is_empty() {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new(format!("Beginning of {title}")).strong().family(crate::markdown::bold()).size(18.0));
+                    ui.label(RichText::new("No messages yet. Say hello!").weak());
+                }
+                post_list(ui, s, &posts, true, &mut actions);
+                // a freshly opened channel stays on its newest message while pictures load,
+                // until the person scrolls or clicks
+                if s.pin_bottom_until.is_some_and(|t| std::time::Instant::now() < t) {
+                    if ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_pressed()) {
+                        actions.push(Action::Unpin);
+                    } else {
+                        ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            });
+        });
+        apply_actions(s, actions, &download_dir);
+        post_dialogs(ui.ctx(), s);
+    }
+
+    /// Settings as the web app shows them: sections on the left, rows with "Edit" on the right.
+    /// "Desktop App" and "Servers" are this app's own (config.json); the rest are the user's
+    /// Mattermost preferences, saved to the server and shared with the web and mobile apps.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut changed = false;
+        let mut theme = false;
+        let active = self.active();
+        let signed_in = self.sessions.get(active).is_some_and(|s| s.phase == Phase::Ready);
+        let tabs: &[&str] = if signed_in { &["Desktop App", "Servers", "Display", "Sidebar", "Advanced"] } else { &["Desktop App", "Servers"] };
+        self.settings_tab = self.settings_tab.min(tabs.len() - 1);
+        egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
+            ui.set_width(860.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").size(22.0).family(crate::markdown::bold()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(egui::Button::new(RichText::new("✕").size(18.0)).frame(false)).on_hover_text("Close").clicked();
+                });
+            });
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(200.0);
+                    for (i, t) in tabs.iter().enumerate() {
+                        let sel = self.settings_tab == i;
+                        let text = RichText::new(*t).size(15.0).color(if sel { th().button_bg } else { th().center_text });
+                        let b = egui::Button::new(text).frame(sel).fill(faded(th().button_bg, 0.12)).min_size(Vec2::new(190.0, 36.0));
+                        if ui.add(b).clicked() {
+                            self.settings_tab = i;
+                            self.settings_edit = None;
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_min_height(480.0);
+                    ui.set_width(600.0);
+                    let edit = &mut self.settings_edit;
+                    match tabs[self.settings_tab] {
+                        "Desktop App" => {
+                            section(ui, "Desktop App Settings");
+                            let cfg = &mut self.cfg;
+                            let onoff = |b: bool| if b { "On" } else { "Off" };
+                            setting_row(ui, edit, "badge", "Show unread mention count", onoff(cfg.show_unread_badge), |ui| {
+                                changed |= ui.checkbox(&mut cfg.show_unread_badge, "In the window title and on the launcher icon").changed();
+                            });
+                            setting_row(ui, edit, "dark", "Dark mode", onoff(cfg.dark_mode), |ui| {
+                                if ui.checkbox(&mut cfg.dark_mode, "Dark top bar, and the dark theme before you sign in").changed() {
+                                    changed = true;
+                                    theme = true;
+                                }
+                            });
+                            setting_row(ui, edit, "full", "Start in full screen", onoff(cfg.start_in_fullscreen), |ui| {
+                                changed |= ui.checkbox(&mut cfg.start_in_fullscreen, "Open the window in full screen").changed();
+                            });
+                            let loc = cfg.download_location.clone();
+                            setting_row(ui, edit, "dl", "Download location", &loc, |ui| {
+                                changed |= ui.add(egui::TextEdit::singleline(&mut cfg.download_location).desired_width(f32::INFINITY)).lost_focus();
+                            });
+                        }
+                        "Servers" => {
+                            section(ui, "Servers");
+                            let mut edit_i = None;
+                            let mut remove = None;
+                            for (i, sv) in self.cfg.servers.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(&sv.name).family(crate::markdown::bold()));
+                                        ui.label(RichText::new(&sv.url).weak());
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.link(RichText::new("Remove").color(th().error)).clicked() {
+                                            remove = Some(i);
+                                        }
+                                        if ui.link("✎ Edit").clicked() {
+                                            edit_i = Some(i);
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                            if ui.add(egui::Button::new(RichText::new("+  Add Server").color(th().button_text)).fill(th().button_bg)).clicked() {
+                                self.form = Some(ServerForm::default());
+                            }
+                            if let Some(i) = edit_i {
+                                let sv = &self.cfg.servers[i];
+                                self.form = Some(ServerForm { editing: Some(i), url: sv.url.clone(), name: sv.name.clone(), ..Default::default() });
+                            }
+                            if let Some(i) = remove {
+                                self.remove_confirm = Some(i);
+                            }
+                        }
+                        tab => {
+                            let s = &mut self.sessions[active];
+                            server_prefs(ui, s, tab, edit);
+                        }
+                    }
+                });
+            });
+        });
+        if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.settings_open = false;
+            self.settings_edit = None;
+        }
+        if changed {
+            self.cfg.save();
+            self.toast("Changes saved", false);
+        }
+        if theme {
+            crate::theme::set(if self.cfg.dark_mode { crate::theme::onyx() } else { crate::theme::DENIM });
+            self.apply_theme(ctx);
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut f) = self.form.take() {
+            let title = if f.editing.is_some() { "Edit Server" } else { "Add Server" };
+            let mut keep = true;
+            let mut save = None;
+            egui::Modal::new(Id::unique("server_form")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(title);
+                ui.add_space(8.0);
+                let label = if f.editing.is_some() { "Save" } else { "Add" };
+                save = Self::server_form_ui(ui, &mut f, &self.cfg.servers, label);
+                ui.separator();
+                if ui.button("Cancel").clicked() {
+                    keep = false;
+                }
+            });
+            if let Some((n, u)) = save {
+                match f.editing {
+                    Some(i) => self.edit_server(i, n, u),
+                    None => self.add_server(n, u),
+                }
+                if let Some(v) = &f.result {
+                    if v.status != api::Status::Ok {
+                        self.toast(v.message.clone(), false);
+                    }
+                }
+            } else if keep {
+                self.form = Some(f);
+            }
+        }
+        if let Some(i) = self.remove_confirm {
+            let name = self.cfg.servers.get(i).map(|s| s.name.clone()).unwrap_or_default();
+            let mut done = false;
+            egui::Modal::new(Id::unique("remove_server")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Remove Server");
+                ui.label(format!("This will remove the server \"{name}\" from the app. You can add it again any time."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(th().error)).clicked() {
+                        self.remove_server(i);
+                        done = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            if done {
+                self.remove_confirm = None;
+            }
+        }
+    }
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.1.elapsed() < Duration::from_secs(5));
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        egui::Area::new(Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -90.0]).show(ctx, |ui| {
+            for (t, _, err) in &self.toasts {
+                egui::Frame::new()
+                    .fill(if *err { th().error } else { Color32::from_rgb(0x3f, 0x43, 0x50) })
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.label(RichText::new(t).color(Color32::WHITE));
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.process_events(&ctx);
+        self.update_title(&ctx);
+        self.screenshot(&ctx);
+
+        // the user's Mattermost theme once signed in, as with the original's theme syncing
+        let want = match self.sessions.get(self.active()) {
+            Some(s) if s.phase == Phase::Ready => s.theme().unwrap_or(crate::theme::DENIM),
+            _ if self.cfg.dark_mode => crate::theme::onyx(),
+            _ => crate::theme::DENIM,
+        };
+        if want != th() {
+            crate::theme::set(want);
+            self.apply_theme(&ctx);
+        }
+        let (shell_bg, _) = shell_colors(self.cfg.dark_mode);
+        egui::Panel::top("top_bar").exact_size(40.0).frame(egui::Frame::new().fill(shell_bg).inner_margin(Margin::symmetric(6, 0))).show(ui, |ui| self.top_bar(ui));
+
+        if self.sessions.is_empty() {
+            egui::CentralPanel::default().show(ui, |ui| self.welcome(ui));
+        } else {
+            let active = self.active();
+            let name = self.cfg.servers[active].name.clone();
+            match self.sessions[active].phase {
+                Phase::Ready => self.chat(ui),
+                Phase::Loading => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() * 0.4);
+                            ui.spinner();
+                            ui.label(format!("Connecting to {name}…"));
+                        });
+                    });
+                }
+                Phase::SignedOut | Phase::SigningIn => {
+                    let s = &mut self.sessions[active];
+                    egui::CentralPanel::default().show(ui, |ui| Self::sign_in(ui, s, &name));
+                }
+            }
+        }
+        if self.settings_open {
+            self.settings_window(&ctx);
+        }
+        self.dialogs(&ctx);
+        self.toasts_ui(&ctx);
+    }
+}
+
+// ---------- small drawing helpers ----------
+
+fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
+    for a in actions {
+        match a {
+            Action::Team(t) => s.select_team(&t),
+            Action::Channel(c) => s.open_channel(&c),
+            Action::Thread(r) => s.open_thread(&r),
+            Action::CloseThread => s.thread = None,
+            Action::Send(c, t, r) => s.send(&c, &t, &r),
+            Action::Download(id, name) => s.download(&id, &name, download_dir),
+            Action::Profile(key, at) => s.show_profile(&key, at),
+            Action::React(post, emoji) => s.toggle_reaction(&post, &emoji),
+            Action::Hover(id) => s.hovered = Some(id),
+            Action::LoadImage(key) => s.load_image(&key),
+            Action::Unpin => s.pin_bottom_until = None,
+            Action::Edit(id) => s.editing = s.find_post(&id).map(|p| (id.clone(), p.message.clone())),
+            Action::Delete(id) => s.deleting = Some(id),
+            Action::Pin(id, pin) => s.set_pinned(&id, pin),
+            Action::Follow(id, on) => s.set_following(&id, on),
+            Action::MarkUnread(id) => {
+                s.mark_unread(&id);
+            }
+            Action::Save(id, on) => s.set_saved(&id, on),
+        }
+    }
+}
+
+fn initials(name: &str) -> String {
+    let mut it = name.split_whitespace().filter_map(|w| w.chars().next());
+    let a: String = it.by_ref().take(2).collect();
+    if a.chars().count() >= 2 { a.to_uppercase() } else { name.chars().take(2).collect::<String>().to_uppercase() }
+}
+
+fn color_for(id: &str) -> Color32 {
+    let h = id.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    let hue = (h % 360) as f32 / 360.0;
+    egui::ecolor::Hsva::new(hue, 0.55, 0.75, 1.0).into()
+}
+
+fn logo(ui: &mut egui::Ui, size: f32) {
+    // neutral mark: a speech bubble made of shapes
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(r.center(), size * 0.5, th().button_bg);
+    p.circle_filled(r.center(), size * 0.28, Color32::WHITE);
+    p.circle_filled(r.center() + Vec2::new(size * 0.1, -size * 0.06), size * 0.12, th().button_bg);
+}
+
+fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let fill = ui.visuals().panel_fill;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(8)
+        .inner_margin(Margin::same(24))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
+        });
+}
+
+fn pill(ui: &mut egui::Ui, n: i64) -> egui::Response {
+    let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+    egui::Frame::new()
+        .fill(th().mention_bg)
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| ui.label(RichText::new(text).small().strong().family(crate::markdown::bold()).color(th().mention_fg)))
+        .response
+}
+
+enum RowIcon {
+    Public,
+    Private,
+    Group(usize),
+    User(String),
+}
+
+/// Outline globe (public channel) or padlock (private channel), as in the web app's sidebar.
+fn paint_channel_icon(p: &egui::Painter, c: egui::Pos2, private: bool, col: Color32) {
+    let st = Stroke::new(1.4, col);
+    if private {
+        let body = egui::Rect::from_center_size(c + Vec2::new(0.0, 2.5), Vec2::new(12.0, 9.0));
+        p.rect_filled(body, 2, col);
+        let pts: Vec<egui::Pos2> = (0..=12).map(|i| {
+            let a = std::f32::consts::PI * i as f32 / 12.0;
+            c + Vec2::new(-3.5 * a.cos(), -2.0 - 4.0 * a.sin())
+        }).collect();
+        p.add(egui::Shape::line(pts, Stroke::new(1.8, col)));
+        p.line_segment([c + Vec2::new(-3.5, -2.0), c + Vec2::new(-3.5, -1.0)], Stroke::new(1.8, col));
+        p.line_segment([c + Vec2::new(3.5, -2.0), c + Vec2::new(3.5, -1.0)], Stroke::new(1.8, col));
+    } else {
+        p.circle_stroke(c, 7.0, st);
+        p.line_segment([c - Vec2::new(7.0, 0.0), c + Vec2::new(7.0, 0.0)], st);
+        let pts: Vec<egui::Pos2> = (0..=16).map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 16.0;
+            c + Vec2::new(3.0 * a.cos(), 7.0 * a.sin())
+        }).collect();
+        p.add(egui::Shape::closed_line(pts, st));
+    }
+}
+
+fn sidebar_row(ui: &mut egui::Ui, s: &Session, icon: RowIcon, name: &str, selected: bool, unread: bool, mentions: i64, actions: &mut Vec<Action>) -> bool {
+    let t = th();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), egui::Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, 0, faded(t.sidebar_text, 0.16));
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())), 0, t.active_border);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 0, t.sidebar_hover);
+    }
+    let bright = selected || unread || mentions > 0;
+    let col = if bright { t.sidebar_text } else { faded(t.sidebar_text, 0.64) };
+    let ic = rect.left_center() + Vec2::new(26.0, 0.0);
+    match icon {
+        RowIcon::Public => paint_channel_icon(ui.painter(), ic, false, col),
+        RowIcon::Private => paint_channel_icon(ui.painter(), ic, true, col),
+        RowIcon::Group(n) => {
+            ui.painter().rect_filled(egui::Rect::from_center_size(ic, Vec2::splat(18.0)), 4, faded(t.sidebar_text, 0.24));
+            ui.painter().text(ic, egui::Align2::CENTER_CENTER, n.to_string(), egui::FontId::new(11.0, crate::markdown::bold()), col);
+        }
+        RowIcon::User(id) => paint_avatar(ui, s, &id, egui::Rect::from_center_size(ic, Vec2::splat(20.0)), actions),
+    }
+    let family = if bright { crate::markdown::bold() } else { egui::FontFamily::Proportional };
+    let font = egui::FontId::new(14.5, family);
+    let max = w - 56.0 - if mentions > 0 { 34.0 } else { 0.0 };
+    let mut shown = name.to_string();
+    let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), col).size().x;
+    if width(&shown) > max {
+        while !shown.is_empty() && width(&format!("{shown}…")) > max {
+            shown.pop();
+        }
+        shown.push('…');
+    }
+    ui.painter().text(rect.left_center() + Vec2::new(44.0, 0.0), egui::Align2::LEFT_CENTER, &shown, font, col);
+    if mentions > 0 {
+        let c = egui::pos2(rect.right() - 24.0, rect.center().y);
+        let r = egui::Rect::from_center_size(c, Vec2::new(28.0, 18.0));
+        ui.painter().rect_filled(r, 9, t.mention_bg);
+        ui.painter().text(c, egui::Align2::CENTER_CENTER, mentions.min(99).to_string(), egui::FontId::new(11.0, crate::markdown::bold()), t.mention_fg);
+    }
+    resp.clicked()
+}
+
+/// Message box like the web app's: the text on top, a formatting toolbar and a send button below.
+/// Enter sends and Shift+Enter makes a new line; with `ctrl_send` it's Ctrl+Enter that sends.
+fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_send: bool) -> bool {
+    let id = Id::unique(id);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mods = if ctrl_send { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
+    let send_key = focused && ui.input_mut(|i| i.consume_key(mods, Key::Enter));
+    let mut send = false;
+    egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.inactive.bg_stroke)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::TextEdit::multiline(text).id(id).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE).lock_focus(true));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let tools: [(RichText, &str, &str, &str); 9] = [
+                    (RichText::new("B").family(crate::markdown::bold()), "Bold", "**", "**"),
+                    (RichText::new("I").italics(), "Italic", "*", "*"),
+                    (RichText::new("S").strikethrough(), "Strikethrough", "~~", "~~"),
+                    (RichText::new("H"), "Heading", "\n### ", ""),
+                    (RichText::new("Link"), "Link", "[", "](https://)"),
+                    (RichText::new("</>").monospace(), "Code", "`", "`"),
+                    (RichText::new("\u{201C}"), "Quote", "\n> ", ""),
+                    (RichText::new("\u{2022}\u{2261}"), "Bulleted list", "\n- ", ""),
+                    (RichText::new("1\u{2261}"), "Numbered list", "\n1. ", ""),
+                ];
+                for (label, tip, before, after) in tools {
+                    if ui.add(egui::Button::new(label.color(faded(th().center_text, 0.64))).frame(false).min_size(Vec2::new(28.0, 26.0))).on_hover_text(tip).clicked() {
+                        wrap_selection(ui.ctx(), id, text, before, after);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(44.0, 30.0), egui::Sense::click());
+                    let ready = !text.trim().is_empty();
+                    let fill = if ready { th().button_bg } else { faded(th().center_text, 0.08) };
+                    ui.painter().rect_filled(r, 4, fill);
+                    let c = r.center();
+                    let col = if ready { th().button_text } else { faded(th().center_text, 0.32) };
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![c + Vec2::new(-7.0, -7.0), c + Vec2::new(8.0, 0.0), c + Vec2::new(-7.0, 7.0), c + Vec2::new(-4.0, 0.0)],
+                        col,
+                        Stroke::NONE,
+                    ));
+                    if resp.on_hover_text(if ctrl_send { "Send (Ctrl+Enter)" } else { "Send (Enter)" }).clicked() {
+                        send = true;
+                    }
+                });
+            });
+        });
+    (send || send_key) && !text.trim().is_empty()
+}
+
+/// Puts markdown around the selected text (or at the cursor); a `before` starting with a new line
+/// goes at the start of the cursor's line instead.
+fn wrap_selection(ctx: &egui::Context, id: Id, text: &mut String, before: &str, after: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let n = text.chars().count();
+    let (mut a, mut b) = st.cursor.char_range().map(|r| {
+        let (x, y) = (r.primary.index.0, r.secondary.index.0);
+        (x.min(y).min(n), x.max(y).min(n))
+    }).unwrap_or((n, n));
+    let byte = |t: &String, c: usize| t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
+    let mut before = before;
+    if let Some(prefix) = before.strip_prefix('\n') {
+        // line formats go at the start of the line
+        let line_start = text[..byte(text, a)].rfind('\n').map(|i| text[..=i].chars().count()).unwrap_or(0);
+        a = line_start;
+        before = prefix;
+        b = b.max(a);
+    }
+    let bb = byte(text, b);
+    text.insert_str(bb, after);
+    let ba = byte(text, a);
+    text.insert_str(ba, before);
+    let shift = before.chars().count();
+    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a + shift), CCursor::new(b + shift))));
+    st.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+fn is_join_leave(kind: &str) -> bool {
+    matches!(
+        kind,
+        "system_join_channel" | "system_leave_channel" | "system_join_team" | "system_leave_team"
+            | "system_add_to_channel" | "system_remove_from_channel" | "system_add_to_team" | "system_remove_from_team"
+    )
+}
+
+/// (time, day) in the user's clock format ("Clock Display").
+fn fmt_time(ms: i64, h24: bool) -> (String, String) {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms).single() {
+        Some(t) => (t.format(if h24 { "%H:%M" } else { "%-I:%M %p" }).to_string(), t.format("%A, %B %-d, %Y").to_string()),
+        None => (String::new(), String::new()),
+    }
+}
+
+fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, actions: &mut Vec<Action>) {
+    let mut prev: Option<&Post> = None;
+    let mut last_day = String::new();
+    let h24 = s.clock_24h();
+    let today = fmt_time(chrono::Utc::now().timestamp_millis(), h24).1;
+    let hide_join_leave = s.hide_join_leave();
+    let click_to_reply = s.pref("display_settings", "click_to_reply") != Some("false");
+    for p in posts {
+        // replies live in their thread, as with the web app's collapsed reply threads
+        if p.delete_at > 0 || (center && !p.root_id.is_empty()) || (hide_join_leave && is_join_leave(&p.kind)) {
+            continue;
+        }
+        let (time, day) = fmt_time(p.create_at, h24);
+        if day != last_day {
+            ui.add_space(10.0);
+            let label = if day == today { "Today".to_string() } else { day.clone() };
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
+            let line = ui.visuals().widgets.noninteractive.bg_stroke;
+            ui.painter().hline(r.x_range(), r.center().y, line);
+            let g = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), ui.visuals().strong_text_color());
+            let bg = egui::Rect::from_center_size(r.center(), g.size() + Vec2::new(20.0, 4.0));
+            ui.painter().rect_filled(bg, 10, ui.visuals().panel_fill);
+            ui.painter().galley(bg.center() - g.size() / 2.0, g, Color32::PLACEHOLDER);
+            last_day = day;
+            prev = None;
+        }
+        let system = p.kind.starts_with("system_");
+        let same = prev.is_some_and(|q| q.user_id == p.user_id && p.create_at - q.create_at < 5 * 60 * 1000 && !q.kind.starts_with("system_") && q.root_id == p.root_id);
+        let key = format!("{}:{}", if center { "channel" } else { "thread" }, p.id);
+        let highlight = ui.painter().add(egui::Shape::Noop);
+        // "Click to open threads": a click on the message (not on its links or buttons) opens
+        // its thread. The click area is last frame's row, added first so everything on it wins.
+        let click_id = Id::unique(("row", &key));
+        let open_root = if p.root_id.is_empty() { p.id.clone() } else { p.root_id.clone() };
+        if center && click_to_reply && !system {
+            if let Some(r) = ui.data(|d| d.get_temp::<egui::Rect>(click_id)) {
+                if ui.interact(r, click_id, egui::Sense::click()).clicked() {
+                    actions.push(Action::Thread(open_root.clone()));
+                }
+            }
+        }
+        let row = ui.horizontal_top(|ui| {
+            if same {
+                ui.add_space(36.0 + ui.spacing().item_spacing.x);
+            } else if system {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 18.0, faded(th().center_text, 0.3));
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "M", egui::FontId::new(15.0, crate::markdown::bold()), th().center_bg);
+            } else {
+                let a = avatar(ui, s, &p.user_id, 36.0, actions);
+                if a.clicked() {
+                    actions.push(Action::Profile(p.user_id.clone(), a.rect.right_top()));
+                }
+            }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                if !same {
+                    ui.horizontal(|ui| {
+                        let name = ui.add(egui::Label::new(RichText::new(if system { "System".into() } else { s.user_name(&p.user_id) }).strong().family(crate::markdown::bold())).sense(egui::Sense::click()));
+                        if !system && name.clone().on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            actions.push(Action::Profile(p.user_id.clone(), name.rect.left_bottom()));
+                        }
+                        if p.is_pinned {
+                            ui.label(RichText::new("📌 Pinned").small().weak());
+                        }
+                        ui.label(RichText::new(&time).small().weak());
+                    });
+                }
+                if system {
+                    ui.add(egui::Label::new(RichText::new(&p.message).italics().weak()).wrap().selectable(true));
+                } else if !p.message.is_empty() {
+                    let mut draw_emoji = |ui: &mut egui::Ui, name: &str| match emoji_image(s, name, 20.0, actions) {
+                        Some(img) => {
+                            ui.add(img).on_hover_text(format!(":{name}:"));
+                            true
+                        }
+                        None => match crate::emoji::glyph(name) {
+                            Some(g) => {
+                                ui.label(RichText::new(g).size(17.0)).on_hover_text(format!(":{name}:"));
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+                    match crate::markdown::show(ui, &p.message, ui.visuals().hyperlink_color, &s.me.username, &mut draw_emoji) {
+                        Some(m) if m.is_empty() => {
+                            if center && click_to_reply {
+                                actions.push(Action::Thread(open_root.clone()));
+                            }
+                        }
+                        Some(m) => {
+                            let at = ui.ctx().pointer_latest_pos().unwrap_or_default();
+                            actions.push(Action::Profile(m, at));
+                        }
+                        None => {}
+                    }
+                    if p.edit_at > 0 {
+                        ui.label(RichText::new("✎ Edited").small().italics().weak());
+                    }
+                }
+                for f in &p.metadata.files {
+                    let key = format!("file:{}", f.id);
+                    let failed = matches!(s.images.get(&key), Some(crate::session::Pic::Failed));
+                    if !failed && (f.has_preview_image || (f.mime_type.starts_with("image/") && f.mime_type != "image/svg+xml")) {
+                        let r = picture(ui, s, &key, (f.width, f.height), actions);
+                        if r.on_hover_text(format!("{} — click to save to your download folder", f.name)).clicked() {
+                            actions.push(Action::Download(f.id.clone(), f.name.clone()));
+                        }
+                        continue;
+                    }
+                    let size = if f.size > 1 << 20 { format!("{:.1} MB", f.size as f64 / 1048576.0) } else { format!("{} KB", (f.size + 1023) / 1024) };
+                    if ui.button(format!("📎 {}  ({size})", f.name)).on_hover_text("Save to your download folder").clicked() {
+                        actions.push(Action::Download(f.id.clone(), f.name.clone()));
+                    }
+                }
+                if s.pref("display_settings", "link_previews") != Some("false") {
+                    for e in &p.metadata.embeds {
+                        link_preview(ui, s, p, e, actions);
+                    }
+                }
+                reactions_row(ui, s, p, actions);
+                if center && p.root_id.is_empty() {
+                    let loaded = posts.iter().filter(|q| q.root_id == p.id && q.delete_at == 0).count();
+                    let replies = (p.reply_count as usize).max(loaded);
+                    if replies > 0 && ui.link(format!("💬 {replies} {}", if replies == 1 { "reply" } else { "replies" })).clicked() {
+                        actions.push(Action::Thread(p.id.clone()));
+                    }
+                }
+            });
+        });
+        ui.data_mut(|d| d.insert_temp(click_id, row.response.rect));
+        if !system {
+            let rect = row.response.rect;
+            if s.hovered.as_deref() == Some(&key) {
+                ui.painter().set(highlight, egui::Shape::rect_filled(rect.expand2(Vec2::new(8.0, 3.0)), 0, ui.visuals().faint_bg_color));
+            }
+            if ui.rect_contains_pointer(rect) && !egui::Popup::is_any_open(ui.ctx()) {
+                actions.push(Action::Hover(key.clone()));
+            }
+            if s.hovered.as_deref() == Some(&key) && ui.clip_rect().contains(rect.right_top() + Vec2::new(-4.0, 4.0)) {
+                action_bar(ui, s, p, rect, &key, actions);
+            }
+        }
+        ui.add_space(if same { 1.0 } else { 6.0 });
+        prev = Some(p);
+    }
+}
+
+/// Reaction chips under a message: one per emoji with its count; click to add or remove yours.
+fn reactions_row(ui: &mut egui::Ui, s: &Session, p: &Post, actions: &mut Vec<Action>) {
+    if p.metadata.reactions.is_empty() {
+        return;
+    }
+    let mut groups: Vec<(&str, Vec<&str>)> = vec![];
+    for r in &p.metadata.reactions {
+        match groups.iter_mut().find(|g| g.0 == r.emoji_name) {
+            Some(g) => g.1.push(&r.user_id),
+            None => groups.push((&r.emoji_name, vec![&r.user_id])),
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (name, users) in groups {
+            let mine = users.contains(&s.me.id.as_str());
+            let count = RichText::new(format!(" {}", users.len())).size(13.0);
+            let who: Vec<String> = users.iter().map(|u| s.user_name(u)).collect();
+            // yours: light blue chip with a blue border, as in the web app
+            let mut btn = match emoji_image(s, name, 18.0, actions) {
+                Some(img) => egui::Button::new((img, count)),
+                None => egui::Button::new(RichText::new(format!("{}{}", crate::emoji::glyph(name).unwrap_or(format!(":{name}:")), count.text())).size(13.0)),
+            }
+            .corner_radius(10);
+            if mine {
+                btn = btn.fill(th().button_bg.gamma_multiply(0.16)).stroke(Stroke::new(1.0, th().button_bg));
+            }
+            if ui.add(btn).on_hover_text(format!("{} reacted with :{name}:", who.join(", "))).clicked() {
+                actions.push(Action::React(p.id.clone(), name.to_string()));
+            }
+        }
+        emoji_picker(ui, s, None, &p.id, actions);
+    });
+}
+
+/// Mattermost's own picture for an emoji: the server's `/static/emoji/<code>.png`, or the
+/// server's custom emoji of that name. None until it has loaded (or when there is none).
+fn emoji_image(s: &Session, name: &str, size: f32, actions: &mut Vec<Action>) -> Option<egui::Image<'static>> {
+    let key = match crate::emoji::code(name) {
+        Some(code) => format!("url:{}/static/emoji/{code}.png", s.api.base),
+        None => format!("custom:{name}"),
+    };
+    match s.images.get(&key) {
+        Some(crate::session::Pic::Ready(t)) => Some(egui::Image::new(egui::load::SizedTexture::new(t.id(), Vec2::splat(size)))),
+        Some(_) => None,
+        None => {
+            actions.push(Action::LoadImage(key));
+            None
+        }
+    }
+}
+
+fn emoji_picker(ui: &mut egui::Ui, s: &Session, label: Option<&str>, post: &str, actions: &mut Vec<Action>) {
+    let button = match label {
+        Some(l) => ui.button(RichText::new(l).size(13.0)),
+        None => icon_button(ui, Glyph::Smiley, false),
+    }
+    .on_hover_text("Add reaction");
+    egui::Popup::menu(&button).show(|ui| {
+        let id = Id::unique("emoji_search");
+        let mut query: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search emoji").desired_width(250.0));
+        ui.data_mut(|d| d.insert_temp(id, query.clone()));
+        let names: Vec<&str> = if query.trim().is_empty() { crate::emoji::QUICK.to_vec() } else { crate::emoji::search(&query, 48) };
+        egui::Grid::new(("emoji", post)).show(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                let btn = match emoji_image(s, name, 24.0, actions) {
+                    Some(img) => egui::Button::new(img).frame(false),
+                    None => egui::Button::new(RichText::new(crate::emoji::glyph(name).unwrap_or_default()).size(20.0)).frame(false),
+                };
+                if ui.add(btn).on_hover_text(format!(":{name}:")).clicked() {
+                    actions.push(Action::React(post.to_string(), name.to_string()));
+                    ui.data_mut(|d| d.remove::<String>(id));
+                    ui.close();
+                }
+                if i % 8 == 7 {
+                    ui.end_row();
+                }
+            }
+        });
+        if names.is_empty() {
+            ui.label(RichText::new("No emoji found").weak());
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Smiley,
+    Bookmark,
+    Reply,
+    Dots,
+}
+
+/// Small one-colour icons of the message action bar, drawn with shapes.
+fn icon_button(ui: &mut egui::Ui, glyph: Glyph, active: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 4, faded(th().button_bg, 0.16));
+    }
+    let col = if resp.hovered() || active { th().button_bg } else { faded(th().center_text, 0.64) };
+    let (c, st, p) = (r.center(), Stroke::new(1.5, col), ui.painter());
+    match glyph {
+        Glyph::Smiley => {
+            p.circle_stroke(c + Vec2::new(-1.5, 1.0), 7.0, st);
+            p.circle_filled(c + Vec2::new(-4.0, -1.0), 1.1, col);
+            p.circle_filled(c + Vec2::new(1.0, -1.0), 1.1, col);
+            let arc: Vec<egui::Pos2> = (0..=8).map(|i| {
+                let a = std::f32::consts::PI * (0.15 + 0.7 * i as f32 / 8.0);
+                c + Vec2::new(-1.5 + 4.0 * a.cos(), 2.5 + 2.5 * a.sin())
+            }).collect();
+            p.add(egui::Shape::line(arc, st));
+            p.line_segment([c + Vec2::new(6.0, -8.0), c + Vec2::new(6.0, -3.0)], st);
+            p.line_segment([c + Vec2::new(3.5, -5.5), c + Vec2::new(8.5, -5.5)], st);
+        }
+        Glyph::Bookmark => {
+            let pts = vec![c + Vec2::new(-5.0, -7.0), c + Vec2::new(5.0, -7.0), c + Vec2::new(5.0, 8.0), c + Vec2::new(0.0, 4.0), c + Vec2::new(-5.0, 8.0)];
+            if active {
+                p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            } else {
+                p.add(egui::Shape::closed_line(pts, st));
+            }
+        }
+        Glyph::Reply => {
+            p.add(egui::Shape::line(vec![c + Vec2::new(-2.0, -6.0), c + Vec2::new(-7.0, -1.0), c + Vec2::new(-2.0, 4.0)], st));
+            let curve: Vec<egui::Pos2> = (0..=8).map(|i| {
+                let t = i as f32 / 8.0;
+                c + Vec2::new(-7.0 + 13.0 * t, -1.0 + 7.0 * t * t)
+            }).collect();
+            p.add(egui::Shape::line(curve, st));
+        }
+        Glyph::Dots => {
+            for dx in [-5.0, 0.0, 5.0] {
+                p.circle_filled(c + Vec2::new(dx, 0.0), 1.6, col);
+            }
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Floating actions on the hovered message, as in the web app: recent reactions, add reaction,
+/// save, reply and the "…" menu.
+fn action_bar(ui: &mut egui::Ui, s: &Session, p: &Post, rect: egui::Rect, key: &str, actions: &mut Vec<Action>) {
+    let mine = p.user_id == s.me.id;
+    let saved = s.is_saved(&p.id);
+    let root = if p.root_id.is_empty() { p.id.clone() } else { p.root_id.clone() };
+    egui::Area::new(Id::unique(("actions", key)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.right_top() + Vec2::new(-8.0, -16.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(Margin::symmetric(4, 2)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for name in ["heart", "+1", "fire"] {
+                        let btn = match emoji_image(s, name, 20.0, actions) {
+                            Some(img) => egui::Button::new(img).frame(false),
+                            None => egui::Button::new(RichText::new(crate::emoji::glyph(name).unwrap_or_default()).size(15.0)).frame(false),
+                        };
+                        if ui.add(btn).on_hover_text(format!(":{name}:")).clicked() {
+                            actions.push(Action::React(p.id.clone(), name.into()));
+                        }
+                    }
+                    emoji_picker(ui, s, None, &p.id, actions);
+                    if icon_button(ui, Glyph::Bookmark, saved).on_hover_text(if saved { "Remove from saved" } else { "Save message" }).clicked() {
+                        actions.push(Action::Save(p.id.clone(), !saved));
+                    }
+                    if icon_button(ui, Glyph::Reply, false).on_hover_text("Reply").clicked() {
+                        actions.push(Action::Thread(root.clone()));
+                    }
+                    let dots = icon_button(ui, Glyph::Dots, false).on_hover_text("Message actions");
+                    egui::Popup::menu(&dots).show(|ui| {
+                        ui.set_min_width(280.0);
+                        let following = p.is_following.unwrap_or(mine);
+                        let mut items: Vec<(&str, &str, Key, Action, bool)> = vec![
+                            ("Reply", "R", Key::R, Action::Thread(root.clone()), false),
+                            (if following { "Unfollow message" } else { "Follow message" }, "F", Key::F, Action::Follow(root.clone(), !following), false),
+                            ("Mark as Unread", "U", Key::U, Action::MarkUnread(p.id.clone()), false),
+                            (if saved { "Remove from Saved" } else { "Save Message" }, "S", Key::S, Action::Save(p.id.clone(), !saved), false),
+                            (if p.is_pinned { "Unpin from Channel" } else { "Pin to Channel" }, "P", Key::P, Action::Pin(p.id.clone(), !p.is_pinned), true),
+                            ("Copy Link", "K", Key::K, Action::Hover(String::new()), true),
+                        ];
+                        if mine {
+                            items.push(("Edit", "E", Key::E, Action::Edit(p.id.clone()), false));
+                        }
+                        items.push(("Copy Text", "C", Key::C, Action::Hover(String::new()), false));
+                        if mine {
+                            items.push(("Delete", "Delete", Key::Delete, Action::Delete(p.id.clone()), false));
+                        }
+                        for (label, short, key, action, sep_after) in items {
+                            let text = if label == "Delete" { RichText::new(label).color(th().error) } else { RichText::new(label) };
+                            let hit = ui.add(egui::Button::new(text).shortcut_text(short).frame(false).min_size(Vec2::new(270.0, 30.0))).clicked()
+                                || ui.input(|i| i.key_pressed(key) && i.modifiers.is_none());
+                            if hit {
+                                match label {
+                                    "Copy Link" => ui.ctx().copy_text(s.permalink(&p.id)),
+                                    "Copy Text" => ui.ctx().copy_text(p.message.clone()),
+                                    _ => actions.push(action),
+                                }
+                                ui.close();
+                                break;
+                            }
+                            if sep_after {
+                                ui.separator();
+                            }
+                        }
+                    });
+                });
+            });
+        });
+}
+
+/// Profile card, edit box and delete confirmation for the active server.
+fn post_dialogs(ctx: &egui::Context, s: &mut Session) {
+    if let Some((key, at)) = s.profile.clone() {
+        let user = s.user_by_key(&key).cloned();
+        let mut close = false;
+        let mut dm = None;
+        let mut sink = vec![];
+        let area = egui::Area::new(Id::unique("profile")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(300.0);
+                let Some(u) = &user else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("@{key}"));
+                    });
+                    return;
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    close = ui.add(egui::Button::new(RichText::new("✕").size(16.0)).frame(false)).on_hover_text("Close").clicked();
+                });
+                ui.vertical_centered(|ui| {
+                    // large photo with the status dot, as on the web app's card
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(128.0), egui::Sense::hover());
+                    paint_avatar(ui, s, &u.id, r, &mut sink);
+                    let status = s.statuses.get(&u.id).cloned();
+                    let dot = r.center() + Vec2::angled(std::f32::consts::FRAC_PI_4) * 56.0;
+                    let st = status.as_ref().map(|x| x.0.as_str()).unwrap_or("offline");
+                    ui.painter().circle_filled(dot, 11.0, ui.visuals().window_fill);
+                    match st {
+                        "online" => ui.painter().circle_filled(dot, 8.0, th().online),
+                        "away" => ui.painter().circle_filled(dot, 8.0, Color32::from_rgb(0xf5, 0xab, 0x00)),
+                        "dnd" => ui.painter().circle_filled(dot, 8.0, th().error),
+                        _ => ui.painter().circle_stroke(dot, 7.0, Stroke::new(2.0, faded(th().center_text, 0.64))),
+                    };
+                    ui.add_space(6.0);
+                    let seen = match status {
+                        Some((st, _)) if st == "online" => "Online".to_string(),
+                        Some((_, last)) if last > 0 => last_online(last),
+                        _ => String::new(),
+                    };
+                    if !seen.is_empty() {
+                        ui.label(RichText::new(seen).small().weak());
+                    }
+                    let full = format!("{} {}", u.first_name, u.last_name).trim().to_string();
+                    if !full.is_empty() {
+                        ui.label(RichText::new(full).family(crate::markdown::bold()).size(21.0));
+                    }
+                    ui.label(RichText::new(format!("@{}", u.username)).size(15.5));
+                    if !u.position.is_empty() {
+                        ui.label(RichText::new(&u.position).size(15.5));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                if !u.email.is_empty() {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 14.0), egui::Sense::hover());
+                        let col = faded(th().center_text, 0.64);
+                        let env = r.shrink2(Vec2::new(1.0, 2.0));
+                        ui.painter().rect_stroke(env, 1, Stroke::new(1.3, col), egui::StrokeKind::Inside);
+                        ui.painter().add(egui::Shape::line(vec![env.left_top(), env.center_top() + Vec2::new(0.0, 5.0), env.right_top()], Stroke::new(1.3, col)));
+                        ui.hyperlink_to(&u.email, format!("mailto:{}", u.email));
+                    });
+                }
+                if let Some(tz) = u.time_zone().and_then(|n| n.parse::<chrono_tz::Tz>().ok()) {
+                    use chrono::{Offset, TimeZone};
+                    let now = chrono::Utc::now().with_timezone(&tz);
+                    let secs = tz.offset_from_utc_datetime(&now.naive_utc()).fix().local_minus_utc();
+                    let (h, m) = (secs / 3600, (secs.abs() % 3600) / 60);
+                    let gmt = if m == 0 { format!("GMT{h:+}") } else { format!("GMT{h:+}:{m:02}") };
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Local Time ({gmt})")).small().family(crate::markdown::bold()));
+                    ui.label(now.format(if s.clock_24h() { "%H:%M" } else { "%-I:%M %p" }).to_string());
+                }
+                if let Some((emoji, text)) = u.custom_status() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Status").small().family(crate::markdown::bold()));
+                    ui.horizontal(|ui| {
+                        if let Some(img) = emoji_image(s, &emoji, 18.0, &mut sink) {
+                            ui.add(img);
+                        } else if let Some(g) = crate::emoji::glyph(&emoji) {
+                            ui.label(g);
+                        }
+                        ui.label(text);
+                    });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let label = if u.id == s.me.id { "Message yourself" } else { "Message" };
+                    if ui.add(egui::Button::new(RichText::new(label).color(th().button_text)).fill(th().button_bg).min_size(Vec2::new(0.0, 34.0))).clicked() {
+                        dm = Some(u.id.clone());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link("Copy @handle").clicked() {
+                            ui.ctx().copy_text(format!("@{}", u.username));
+                            close = true;
+                        }
+                    });
+                });
+            });
+        });
+        // pictures the card asked for start loading next frame
+        for a in sink {
+            if let Action::LoadImage(k) = a {
+                s.load_image(&k);
+            }
+        }
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
+        let opened_now = ctx.input(|i| i.pointer.interact_pos()) == Some(at);
+        if let Some(id) = dm {
+            s.open_dm(&id);
+        } else if close || ctx.input(|i| i.key_pressed(Key::Escape)) || (outside && !opened_now) {
+            s.profile = None;
+        }
+    }
+    if let Some((_, text)) = &mut s.editing {
+        let mut save = false;
+        let mut cancel = false;
+        egui::Modal::new(Id::unique("edit_post")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Edit message");
+            ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                save = ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(th().button_bg)).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            s.save_edit();
+        } else if cancel {
+            s.editing = None;
+        }
+    }
+    if s.deleting.is_some() {
+        let mut yes = false;
+        let mut no = false;
+        egui::Modal::new(Id::unique("delete_post")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Delete message");
+            ui.label("Are you sure you want to delete this message? Replies to it are deleted too.");
+            ui.horizontal(|ui| {
+                yes = ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(th().error)).clicked();
+                no = ui.button("Cancel").clicked();
+            });
+        });
+        if yes {
+            s.confirm_delete();
+        } else if no {
+            s.deleting = None;
+        }
+    }
+}
+
+/// A picture in a message, scaled to fit (at most 480×320), loaded in the background.
+fn picture(ui: &mut egui::Ui, s: &Session, key: &str, size_hint: (i64, i64), actions: &mut Vec<Action>) -> egui::Response {
+    use crate::session::Pic;
+    let pic = s.images.get(key);
+    if pic.is_none() {
+        actions.push(Action::LoadImage(key.to_string()));
+    }
+    let (w, h) = match pic {
+        Some(Pic::Ready(t)) => (t.size()[0] as f32, t.size()[1] as f32),
+        _ if size_hint.0 > 0 && size_hint.1 > 0 => (size_hint.0 as f32, size_hint.1 as f32),
+        _ => (240.0, 135.0),
+    };
+    let scale = (ui.available_width().min(480.0) / w).min(320.0 / h).min(1.0);
+    let size = Vec2::new(w * scale, h * scale);
+    match pic {
+        Some(Pic::Ready(t)) => ui
+            .add(egui::Image::from_texture(t).fit_to_exact_size(size).corner_radius(4).sense(egui::Sense::click()))
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
+        // a picture that couldn't be loaded takes no room
+        Some(Pic::Failed) => ui.allocate_response(Vec2::ZERO, egui::Sense::hover()),
+        _ => {
+            let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            ui.painter().rect_filled(r, 4, ui.visuals().faint_bg_color);
+            resp
+        }
+    }
+}
+
+/// Link preview card (Open Graph title, description, site and picture), or a linked picture.
+fn link_preview(ui: &mut egui::Ui, s: &Session, p: &Post, e: &crate::api::Embed, actions: &mut Vec<Action>) {
+    let size_of = |url: &str| p.metadata.images.get(url).map(|i| (i.width, i.height)).unwrap_or((0, 0));
+    match e.kind.as_str() {
+        "image" => {
+            if picture(ui, s, &format!("url:{}", e.url), size_of(&e.url), actions).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&e.url));
+            }
+        }
+        "opengraph" => {
+            let d = &e.data;
+            let text = |k: &str| d[k].as_str().unwrap_or("").trim().to_string();
+            let (title, desc, site) = (text("title"), text("description"), text("site_name"));
+            if title.is_empty() && desc.is_empty() {
+                return;
+            }
+            let img = d["images"].get(0).and_then(|i| {
+                let url = i["secure_url"].as_str().filter(|u| !u.is_empty()).or(i["url"].as_str())?.to_string();
+                let own = (i["width"].as_i64().unwrap_or(0), i["height"].as_i64().unwrap_or(0));
+                let size = if own.0 > 0 && own.1 > 0 { own } else { size_of(&url) };
+                Some((url, size))
+            });
+            ui.horizontal_top(|ui| {
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 64.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, 2, ui.visuals().widgets.noninteractive.bg_stroke.color);
+                ui.vertical(|ui| {
+                    ui.set_max_width(520.0);
+                    if !site.is_empty() {
+                        ui.label(RichText::new(site).small().weak());
+                    }
+                    if !title.is_empty() {
+                        ui.hyperlink_to(RichText::new(title).family(crate::markdown::bold()), &e.url);
+                    }
+                    if !desc.is_empty() {
+                        let short: String = desc.chars().take(300).collect();
+                        ui.add(egui::Label::new(RichText::new(short).weak()).wrap());
+                    }
+                    if let Some((u, size)) = img {
+                        if picture(ui, s, &format!("url:{u}"), size, actions).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&e.url));
+                        }
+                    }
+                });
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The desktop shell's own bar: light grey, or dark with dark mode (independent of the server theme).
+fn shell_colors(dark: bool) -> (Color32, Color32) {
+    if dark { (Color32::from_rgb(0x20, 0x21, 0x24), Color32::from_rgb(0xe8, 0xe8, 0xea)) } else { (Color32::from_rgb(0xeb, 0xeb, 0xee), Color32::from_rgb(0x3f, 0x43, 0x50)) }
+}
+
+/// A one-colour gear drawn with shapes (the emoji font would draw a coloured one).
+fn gear_button(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let c = r.center();
+    let col = if resp.hovered() { color } else { faded(color, 0.8) };
+    let p = ui.painter();
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let d = Vec2::angled(a);
+        p.line_segment([c + d * 6.0, c + d * 9.0], Stroke::new(3.0, col));
+    }
+    p.circle_stroke(c, 5.5, Stroke::new(2.5, col));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A user's profile picture (round), with coloured initials until it loads. Clickable.
+fn avatar(ui: &mut egui::Ui, s: &Session, user_id: &str, size: f32, actions: &mut Vec<Action>) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    paint_avatar(ui, s, user_id, r, actions);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_avatar(ui: &egui::Ui, s: &Session, user_id: &str, r: egui::Rect, actions: &mut Vec<Action>) {
+    let key = format!("avatar:{user_id}");
+    match s.images.get(&key) {
+        Some(crate::session::Pic::Ready(t)) => {
+            egui::Image::new(egui::load::SizedTexture::new(t.id(), r.size())).corner_radius((r.width() / 2.0) as u8).paint_at(ui, r);
+        }
+        other => {
+            if other.is_none() {
+                actions.push(Action::LoadImage(key));
+            }
+            ui.painter().circle_filled(r.center(), r.width() / 2.0, color_for(user_id));
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, initials(&s.user_name(user_id)), egui::FontId::proportional(r.width() * 0.38), Color32::WHITE);
+        }
+    }
+}
+
+/// "Send Messages on CTRL+ENTER": always, or only for drafts that start a code block.
+fn ctrl_send(s: &Session, draft: &str) -> bool {
+    match s.pref("advanced_settings", "send_on_ctrl_enter") {
+        Some("true") => true,
+        _ => s.pref("advanced_settings", "code_block_ctrl_enter") != Some("false") && draft.trim_start().starts_with("```"),
+    }
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(19.0).family(crate::markdown::bold()));
+    ui.add_space(4.0);
+    ui.separator();
+}
+
+/// One settings row: title, current value, and an "Edit" that opens its editor in place.
+fn setting_row(ui: &mut egui::Ui, open: &mut Option<&'static str>, key: &'static str, title: &str, value: &str, editor: impl FnOnce(&mut egui::Ui)) {
+    let editing = *open == Some(key);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).family(crate::markdown::bold()));
+            if !editing {
+                ui.label(RichText::new(value).weak());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let label = if editing { "Done" } else { "✎ Edit" };
+            if ui.link(label).clicked() {
+                *open = if editing { None } else { Some(key) };
+            }
+        });
+    });
+    if editing {
+        ui.indent(key, editor);
+    }
+    ui.add_space(6.0);
+    ui.separator();
+}
+
+/// The Mattermost preferences sections (Display, Sidebar, Advanced) for the signed-in server.
+fn server_prefs(ui: &mut egui::Ui, s: &mut Session, tab: &str, edit: &mut Option<&'static str>) {
+    let mut set: Option<(&str, &str, String)> = None;
+    match tab {
+        "Display" => {
+            section(ui, "Display Settings");
+            let h24 = s.clock_24h();
+            setting_row(ui, edit, "clock", "Clock Display", if h24 { "24-hour clock (example: 16:00)" } else { "12-hour clock (example: 4:00 PM)" }, |ui| {
+                if ui.radio(!h24, "12-hour clock (example: 4:00 PM)").clicked() {
+                    set = Some(("display_settings", "use_military_time", "false".into()));
+                }
+                if ui.radio(h24, "24-hour clock (example: 16:00)").clicked() {
+                    set = Some(("display_settings", "use_military_time", "true".into()));
+                }
+            });
+            let previews = s.pref("display_settings", "link_previews") != Some("false");
+            setting_row(ui, edit, "previews", "Website Link Previews", if previews { "On" } else { "Off" }, |ui| {
+                for (on, label) in [(true, "On"), (false, "Off")] {
+                    if ui.radio(previews == on, label).clicked() {
+                        set = Some(("display_settings", "link_previews", on.to_string()));
+                    }
+                }
+            });
+        }
+        "Sidebar" => {
+            section(ui, "Sidebar Settings");
+            let n = s.pref("sidebar_settings", "limit_visible_dms_gms").unwrap_or("40").to_string();
+            setting_row(ui, edit, "dms", "Number of direct messages to show", &n, |ui| {
+                for v in ["10", "15", "20", "40"] {
+                    if ui.radio(n == v, v).clicked() {
+                        set = Some(("sidebar_settings", "limit_visible_dms_gms", v.into()));
+                    }
+                }
+            });
+        }
+        _ => {
+            section(ui, "Advanced Settings");
+            let mode = match (s.pref("advanced_settings", "send_on_ctrl_enter"), s.pref("advanced_settings", "code_block_ctrl_enter")) {
+                (Some("true"), _) => 0,
+                (_, Some("false")) => 2,
+                _ => 1,
+            };
+            let labels = ["On for all messages", "On only for code blocks starting with ```", "Off"];
+            setting_row(ui, edit, "ctrl", "Send Messages on CTRL+ENTER", labels[mode], |ui| {
+                for (i, l) in labels.iter().enumerate() {
+                    if ui.radio(mode == i, *l).clicked() {
+                        let (all, code) = match i { 0 => ("true", "true"), 1 => ("false", "true"), _ => ("false", "false") };
+                        set = Some(("advanced_settings", "send_on_ctrl_enter", all.into()));
+                        s.set_pref("advanced_settings", "code_block_ctrl_enter", code);
+                    }
+                }
+            });
+            let jl = !s.hide_join_leave();
+            setting_row(ui, edit, "jl", "Enable Join/Leave Messages", if jl { "On" } else { "Off" }, |ui| {
+                for (on, label) in [(true, "On"), (false, "Off")] {
+                    if ui.radio(jl == on, label).clicked() {
+                        set = Some(("advanced_settings", "join_leave", on.to_string()));
+                    }
+                }
+            });
+        }
+    }
+    if let Some((c, n, v)) = set {
+        s.set_pref(c, n, &v);
+    }
+}
+
+/// "Last online …" as the web app words it.
+fn last_online(ms: i64) -> String {
+    let mins = (chrono::Utc::now().timestamp_millis() - ms).max(0) / 60_000;
+    match mins {
+        0 => "Last online just now".into(),
+        1..=59 => format!("Last online {mins} min. ago"),
+        60..=1439 => format!("Last online {} hr. ago", mins / 60),
+        1440..=2879 => "Last online yesterday".into(),
+        _ => format!("Last online {} days ago", mins / 1440),
+    }
+}
