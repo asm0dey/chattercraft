@@ -10,7 +10,7 @@ jobs:
     services:
       # a throwaway Mattermost server for the test that talks to a real one
       mattermost:
-        image: mattermost/mattermost-preview
+        image: mattermost/mattermost-preview@sha256:a83c4c0e783e6d4f8b0266548c39b5c0d08947d104878b96e86363f967382a5b
         ports:
           - 8065:8065
     steps:
