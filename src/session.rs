@@ -58,6 +58,15 @@ pub enum Phase {
     Ready,
 }
 
+/// A picture opened in the viewer: its message-size key (`file:<id>` / `url:<address>`), its name,
+/// and the file id for Download (pictures from links have none).
+#[derive(Clone)]
+pub struct Lightbox {
+    pub key: String,
+    pub name: String,
+    pub file_id: Option<String>,
+}
+
 pub enum Pic {
     Loading,
     Ready(egui::TextureHandle),
@@ -119,6 +128,8 @@ pub struct Session {
     pub adding_member: Option<(String, String)>,
     /// Remind > Custom: (post id, date "YYYY-MM-DD", time "HH:MM")
     pub custom_reminder: Option<(String, String, String)>,
+    /// picture shown large over the chat
+    pub lightbox: Option<Lightbox>,
     forward: Vec<String>,
     pub email_login: bool,
     sso_alive: Option<Arc<AtomicBool>>,
@@ -176,6 +187,7 @@ impl Session {
             leaving: None,
             adding_member: None,
             custom_reminder: None,
+            lightbox: None,
             forward: vec![],
             email_login: true,
             sso_alive: None,
@@ -678,8 +690,10 @@ impl Session {
         self.images.insert(key.to_string(), Pic::Loading);
         let key = key.to_string();
         self.spawn(move |api| {
+            // the picture viewer gets a sharper copy than a message does
+            let (w, h) = if key.starts_with("full:") { (2560, 1600) } else { (960, 720) };
             let img = api.image_bytes(&key).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
-                let i = i.thumbnail(960, 720).to_rgba8();
+                let i = i.thumbnail(w, h).to_rgba8();
                 egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
             });
             Ev::Image(key, img)

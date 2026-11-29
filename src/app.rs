@@ -43,6 +43,7 @@ enum Action {
     Hover(String),
     LoadImage(String),
     Chan(String, ChanOp),
+    View(crate::session::Lightbox),
     Remind(String, i64),
     RemindCustom(String),
     Unpin,
@@ -756,7 +757,7 @@ impl App {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a channel on the left.").weak()));
             });
             apply_actions(s, actions, &download_dir);
-            post_dialogs(ui.ctx(), s);
+            post_dialogs(ui.ctx(), s, &download_dir);
             return;
         };
         let (title, header, kind, other) = s
@@ -816,7 +817,7 @@ impl App {
             });
         });
         apply_actions(s, actions, &download_dir);
-        post_dialogs(ui.ctx(), s);
+        post_dialogs(ui.ctx(), s, &download_dir);
     }
 
     /// Settings as the web app shows them: sections on the left, rows with "Edit" on the right.
@@ -1080,6 +1081,7 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
             Action::Hover(id) => s.hovered = Some(id),
             Action::LoadImage(key) => s.load_image(&key),
             Action::Remind(id, at) => s.set_reminder(&id, at),
+            Action::View(lb) => s.lightbox = Some(lb),
             Action::RemindCustom(id) => {
                 let (d, t) = tomorrow_9();
                 s.custom_reminder = Some((id, d.format("%Y-%m-%d").to_string(), t));
@@ -1497,8 +1499,8 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
                     let failed = matches!(s.images.get(&key), Some(crate::session::Pic::Failed));
                     if !failed && (f.has_preview_image || (f.mime_type.starts_with("image/") && f.mime_type != "image/svg+xml")) {
                         let r = picture(ui, s, &key, (f.width, f.height), actions);
-                        if r.on_hover_text(format!("{} — click to save to your download folder", f.name)).clicked() {
-                            actions.push(Action::Download(f.id.clone(), f.name.clone()));
+                        if r.on_hover_text(&f.name).clicked() {
+                            actions.push(Action::View(crate::session::Lightbox { key: key.clone(), name: f.name.clone(), file_id: Some(f.id.clone()) }));
                         }
                         continue;
                     }
@@ -1779,7 +1781,8 @@ fn action_bar(ui: &mut egui::Ui, s: &Session, p: &Post, rect: egui::Rect, key: &
 }
 
 /// Profile card, edit box and delete confirmation for the active server.
-fn post_dialogs(ctx: &egui::Context, s: &mut Session) {
+fn post_dialogs(ctx: &egui::Context, s: &mut Session, download_dir: &str) {
+    lightbox(ctx, s, download_dir);
     if let Some((key, at)) = s.profile.clone() {
         let user = s.user_by_key(&key).cloned();
         let mut close = false;
@@ -2039,8 +2042,12 @@ fn link_preview(ui: &mut egui::Ui, s: &Session, p: &Post, e: &crate::api::Embed,
     let size_of = |url: &str| p.metadata.images.get(url).map(|i| (i.width, i.height)).unwrap_or((0, 0));
     match e.kind.as_str() {
         "image" => {
-            if picture(ui, s, &format!("url:{}", e.url), size_of(&e.url), actions).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(&e.url));
+            let key = format!("url:{}", e.url);
+            let r = picture(ui, s, &key, size_of(&e.url), actions);
+            let r = crate::markdown::link_menu(r, &e.url);
+            if r.clicked() {
+                let name = e.url.rsplit('/').next().unwrap_or("picture").to_string();
+                actions.push(Action::View(crate::session::Lightbox { key, name, file_id: None }));
             }
         }
         "opengraph" => {
@@ -2065,7 +2072,7 @@ fn link_preview(ui: &mut egui::Ui, s: &Session, p: &Post, e: &crate::api::Embed,
                         ui.label(RichText::new(site).small().weak());
                     }
                     if !title.is_empty() {
-                        ui.hyperlink_to(RichText::new(title).family(crate::markdown::bold()), &e.url);
+                        crate::markdown::link_menu(ui.hyperlink_to(RichText::new(title).family(crate::markdown::bold()), &e.url), &e.url);
                     }
                     if !desc.is_empty() {
                         let short: String = desc.chars().take(300).collect();
@@ -2692,5 +2699,82 @@ mod composer_tests {
         assert!(!sent && text.contains('\n'), "Enter adds a line in a code block");
         let (sent, _) = press("```code", &[(Key::Enter, egui::Modifiers::COMMAND)], true);
         assert!(sent, "Ctrl+Enter sends");
+    }
+}
+
+/// The picture viewer: the picture large over a dark backdrop, its name, Download / Open in
+/// Browser and Close. Esc or a click beside the picture closes it.
+fn lightbox(ctx: &egui::Context, s: &mut Session, download_dir: &str) {
+    use crate::session::Pic;
+    let Some(lb) = s.lightbox.clone() else { return };
+    let full = format!("full:{}", lb.key);
+    if !s.images.contains_key(&full) {
+        s.load_image(&full);
+    }
+    // the sharp copy once it is there, the message-size one meanwhile
+    let tex = match (s.images.get(&full), s.images.get(&lb.key)) {
+        (Some(Pic::Ready(t)), _) | (_, Some(Pic::Ready(t))) => Some(t.clone()),
+        _ => None,
+    };
+    let loading = matches!(s.images.get(&full), Some(Pic::Loading));
+    let screen = ctx.content_rect();
+    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    egui::Area::new(Id::unique("lightbox")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let backdrop = ui.allocate_rect(screen, egui::Sense::click());
+        ui.painter().rect_filled(screen, 0, Color32::from_black_alpha(220));
+        let bar = egui::Rect::from_min_size(screen.min, Vec2::new(screen.width(), 56.0));
+        let area = egui::Rect::from_min_max(egui::pos2(screen.min.x + 40.0, bar.max.y), screen.max - Vec2::new(40.0, 40.0));
+        let mut on_picture = false;
+        match &tex {
+            Some(t) => {
+                let size = t.size_vec2();
+                let scale = (area.width() / size.x).min(area.height() / size.y).min(2.0);
+                let rect = egui::Rect::from_center_size(area.center(), size * scale);
+                egui::Image::new(egui::load::SizedTexture::new(t.id(), rect.size())).paint_at(ui, rect);
+                on_picture = ui.ctx().pointer_latest_pos().is_some_and(|p| rect.contains(p));
+            }
+            None => {
+                let failed = matches!(s.images.get(&full), Some(Pic::Failed));
+                let note = if failed { "Couldn't load this picture." } else { "Loading…" };
+                ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, note, egui::FontId::proportional(18.0), Color32::WHITE);
+            }
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(20.0, 10.0))), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new(&lb.name).color(Color32::WHITE).family(crate::markdown::bold()).size(16.0));
+                if loading {
+                    ui.spinner();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let white = |t: &str| RichText::new(t).color(Color32::WHITE);
+                    if ui.add(egui::Button::new(white("✕").size(18.0)).frame(false)).on_hover_text("Close (Esc)").clicked() {
+                        close = true;
+                    }
+                    match &lb.file_id {
+                        Some(id) => {
+                            if ui.add(egui::Button::new(white("Download")).fill(Color32::from_white_alpha(30))).clicked() {
+                                s.download(id, &lb.name, download_dir);
+                            }
+                        }
+                        None => {
+                            let url = lb.key.trim_start_matches("url:").to_string();
+                            if ui.add(egui::Button::new(white("Open in Browser")).fill(Color32::from_white_alpha(30))).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                            }
+                            if ui.add(egui::Button::new(white("Copy Link")).fill(Color32::from_white_alpha(30))).clicked() {
+                                ui.ctx().copy_text(url);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        let on_bar = ui.ctx().pointer_latest_pos().is_some_and(|p| bar.contains(p));
+        if backdrop.clicked() && !on_picture && !on_bar {
+            close = true;
+        }
+    });
+    if close {
+        s.lightbox = None;
     }
 }

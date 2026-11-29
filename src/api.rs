@@ -358,6 +358,13 @@ impl Api {
     }
     /// Bytes of an image: a file's preview (`file:<id>`) or a picture from a link (`url:<address>`).
     pub fn image_bytes(&self, key: &str) -> R<Vec<u8>> {
+        // full size for the picture viewer: the file itself, or the same web address
+        if let Some(rest) = key.strip_prefix("full:") {
+            return match rest.strip_prefix("file:") {
+                Some(id) => self.bytes(&format!("files/{id}")),
+                None => self.image_bytes(rest),
+            };
+        }
         if let Some(id) = key.strip_prefix("file:") {
             return self.bytes(&format!("files/{id}/preview"));
         }

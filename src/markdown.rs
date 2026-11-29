@@ -184,7 +184,7 @@ fn rich(t: &str, st: Style, quoted: bool) -> RichText {
 fn span(ui: &mut egui::Ui, t: &str, st: Style, href: Option<String>, quoted: bool, link: Color32, me: &str, emoji: &mut dyn FnMut(&mut egui::Ui, &str) -> bool) -> Option<String> {
     let mut clicked = None;
     if let Some(h) = href {
-        ui.hyperlink_to(rich(t, st, quoted).color(link), h);
+        link_menu(ui.hyperlink_to(rich(t, st, quoted).color(link), &h), &h);
         return None;
     }
     if st.heading == Some(0.0) {
@@ -216,7 +216,7 @@ fn span(ui: &mut egui::Ui, t: &str, st: Style, href: Option<String>, quoted: boo
             plain.push_str(tail);
         } else if w_clean.starts_with("http://") || w_clean.starts_with("https://") {
             text_clicked |= flush(ui, &mut plain);
-            ui.hyperlink_to(rich(w_clean, st, quoted).color(link), w_clean);
+            link_menu(ui.hyperlink_to(rich(w_clean, st, quoted).color(link), w_clean), w_clean);
             plain.push_str(&w[w_clean.len()..]);
             plain.push_str(tail);
         } else if w_clean.len() > 1 && w_clean.starts_with('@') {
@@ -361,4 +361,19 @@ mod tests {
         assert!(super::is_special_mention("Here"));
         assert!(!super::is_special_mention("alice"));
     }
+}
+
+/// Right-click on a link: open it or copy it.
+pub fn link_menu(resp: egui::Response, url: &str) -> egui::Response {
+    resp.context_menu(|ui| {
+        if ui.button("Open Link").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ui.close();
+        }
+        if ui.button("Copy Link").clicked() {
+            ui.ctx().copy_text(url.to_string());
+            ui.close();
+        }
+    });
+    resp
 }
