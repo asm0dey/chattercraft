@@ -1,13 +1,30 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "docker:pinDigests"],
-  "vulnerabilityAlerts": { "enabled": true },
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests"
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
   "packageRules": [
     {
       "description": "One grouped PR for all non-major updates; majors and security fixes stay separate",
-      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
       "groupName": "all non-major dependencies",
       "groupSlug": "all-non-major"
+    },
+    {
+      "description": "zbus 6 dropped the blocking API the Linux unread badge uses (src/badge.rs); stay on 5 until the badge moves to async",
+      "matchPackageNames": [
+        "zbus"
+      ],
+      "allowedVersions": "<6"
     }
   ]
 }
