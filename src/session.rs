@@ -692,6 +692,15 @@ impl Session {
         self.mark_viewed(id);
     }
 
+    /// The window came to the front: messages that arrived in the open channel while it was in
+    /// the background are now on screen, so they count as read (as in the web app).
+    pub fn window_focused(&mut self) {
+        if let Some(c) = self.current_channel().filter(|c| self.unread(c) || self.mentions(c) > 0) {
+            let id = c.id.clone();
+            self.mark_viewed(&id);
+        }
+    }
+
     pub fn mark_viewed(&mut self, id: &str) {
         if let Some(m) = self.members.get_mut(id) {
             m.last_viewed_at = chrono::Utc::now().timestamp_millis();
@@ -1206,10 +1215,16 @@ impl Session {
                     }
                 }
             }
-            "channel_viewed" => {
-                if let Some(cid) = data["channel_id"].as_str() {
+            // read elsewhere (the phone, the browser, or this app): newer servers send one
+            // event for several channels
+            "channel_viewed" | "multiple_channels_viewed" => {
+                let ids: Vec<String> = match data["channel_times"].as_object() {
+                    Some(times) => times.keys().cloned().collect(),
+                    None => data["channel_id"].as_str().map(String::from).into_iter().collect(),
+                };
+                for cid in ids {
                     let total = self.channels.iter().find(|c| c.id == cid).map(|c| c.total_msg_count);
-                    if let (Some(m), Some(t)) = (self.members.get_mut(cid), total) {
+                    if let (Some(m), Some(t)) = (self.members.get_mut(&cid), total) {
                         m.msg_count = t;
                         m.mention_count = 0;
                     }
@@ -1466,6 +1481,22 @@ mod tests {
         let mut s = session();
         s.apply(posted(post("p1", "random", "bob", "", "hi @me"), "O", &["me"], "bob"), true);
         s.apply(Ev::Ws(json!({"event": "channel_viewed", "data": {"channel_id": "random"}})), true);
+        assert_eq!(s.total_mentions(), 0);
+        assert!(!s.any_unread());
+    }
+
+    /// A message that came while the window was in the background is read once the window
+    /// comes to the front; reading on another device clears it too.
+    #[test]
+    fn read_on_focus_or_elsewhere() {
+        let mut s = session();
+        s.apply(posted(post("p1", "general", "bob", "", "hi"), "O", &[], "bob"), false);
+        assert!(s.any_unread(), "the window was in the background");
+        s.window_focused();
+        assert!(!s.any_unread());
+        s.apply(posted(post("p2", "dm", "bob", "", "hey"), "D", &[], "bob"), true);
+        assert_eq!(s.total_mentions(), 1);
+        s.apply(Ev::Ws(json!({"event": "multiple_channels_viewed", "data": {"channel_times": {"dm": 1}}})), true);
         assert_eq!(s.total_mentions(), 0);
         assert!(!s.any_unread());
     }

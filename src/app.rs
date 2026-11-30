@@ -77,6 +77,8 @@ pub struct App {
     frames: u32,
     shot_done: Arc<AtomicBool>,
     shot_requested: bool,
+    /// whether the window had focus last frame, to notice it coming to the front
+    was_focused: bool,
 }
 
 impl App {
@@ -106,6 +108,7 @@ impl App {
             shot_done: Arc::new(AtomicBool::new(false)),
             shot_requested: false,
             pending_keys: vec![],
+            was_focused: true,
         };
         let urls: Vec<String> = app.cfg.servers.iter().map(|s| s.url.clone()).collect();
         for u in urls {
@@ -1027,6 +1030,14 @@ impl eframe::App for App {
     // so messages, unread counts, the badge and notifications keep coming
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.was_focused {
+            let active = self.active();
+            if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
+                s.window_focused();
+            }
+        }
+        self.was_focused = focused;
         self.update_title(ctx);
     }
 
