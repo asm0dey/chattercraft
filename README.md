@@ -6,7 +6,8 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 
 ## Linux
     sh install-linux.sh
-Installs the program in `~/.local/bin` and a "Chattercraft" menu entry.
+Installs the program in `~/.local/bin` and a "Chattercraft" menu entry. Building it needs the
+ALSA headers for notification sounds (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
 
 ## macOS (11 or later)
     sh build-macos.sh

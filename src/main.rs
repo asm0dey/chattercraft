@@ -10,6 +10,7 @@ mod emoji;
 mod macos;
 mod markdown;
 mod session;
+mod sound;
 mod sso;
 mod theme;
 

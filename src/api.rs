@@ -22,6 +22,9 @@ pub struct User {
     /// {useAutomaticTimezone, automaticTimezone, manualTimezone}
     #[serde(default)]
     pub timezone: serde_json::Value,
+    /// Notification settings (only for the signed-in user): desktop_sound, desktop_notification_sound...
+    #[serde(default)]
+    pub notify_props: serde_json::Value,
     /// holds `customStatus` (a JSON string: emoji, text)
     #[serde(default)]
     pub props: serde_json::Value,

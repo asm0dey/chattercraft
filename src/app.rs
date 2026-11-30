@@ -202,6 +202,10 @@ impl App {
             if let Some((t, e)) = note {
                 self.toast(t, e);
             }
+            let sound = notify.as_ref().and_then(|_| self.sessions[i].notification_sound());
+            if let Some(name) = sound {
+                crate::sound::play(&name);
+            }
             if let Some((title, body)) = notify {
                 // "{serverName}: {title}" as in the original (index.js @1534200)
                 let summary = format!("{}: {}", self.cfg.servers.get(i).map(|s| s.name.as_str()).unwrap_or(""), title);
@@ -844,7 +848,7 @@ impl App {
         let mut theme = false;
         let active = self.active();
         let signed_in = self.sessions.get(active).is_some_and(|s| s.phase == Phase::Ready);
-        let tabs: &[&str] = if signed_in { &["Desktop App", "Servers", "Display", "Sidebar", "Advanced"] } else { &["Desktop App", "Servers"] };
+        let tabs: &[&str] = if signed_in { &["Desktop App", "Servers", "Notifications", "Display", "Sidebar", "Advanced"] } else { &["Desktop App", "Servers"] };
         self.settings_tab = self.settings_tab.min(tabs.len() - 1);
         egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
             ui.set_width(860.0);
@@ -2210,6 +2214,22 @@ fn setting_row(ui: &mut egui::Ui, open: &mut Option<&'static str>, key: &'static
 fn server_prefs(ui: &mut egui::Ui, s: &mut Session, tab: &str, edit: &mut Option<&'static str>) {
     let mut set: Option<(&str, &str, String)> = None;
     match tab {
+        "Notifications" => {
+            section(ui, "Notifications");
+            let sound = s.notification_sound();
+            setting_row(ui, edit, "sound", "Notification sound", sound.as_deref().unwrap_or("Off"), |ui| {
+                ui.label(RichText::new("Played with desktop notifications for direct messages and mentions.").weak());
+                if ui.radio(sound.is_none(), "Off").clicked() {
+                    s.set_notify_props(&[("desktop_sound", "false")]);
+                }
+                for (name, _) in crate::sound::SOUNDS {
+                    if ui.radio(sound.as_deref() == Some(name), name).clicked() {
+                        s.set_notify_props(&[("desktop_sound", "true"), ("desktop_notification_sound", name)]);
+                        crate::sound::play(name);
+                    }
+                }
+            });
+        }
         "Display" => {
             section(ui, "Display Settings");
             let h24 = s.clock_24h();

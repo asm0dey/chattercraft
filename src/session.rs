@@ -692,6 +692,31 @@ impl Session {
         self.mark_viewed(id);
     }
 
+    /// The sound to play with a desktop notification, from the user's notification settings
+    /// on the server (the web app's Settings > Notifications); None when sounds are off.
+    pub fn notification_sound(&self) -> Option<String> {
+        let p = &self.me.notify_props;
+        if p["desktop_sound"].as_str() == Some("false") {
+            return None;
+        }
+        Some(p["desktop_notification_sound"].as_str().filter(|s| !s.is_empty()).unwrap_or("Bing").to_string())
+    }
+
+    /// Change notification settings on the server, in one request.
+    pub fn set_notify_props(&mut self, props: &[(&str, &str)]) {
+        // the server replaces all notification settings at once: never send a partial set
+        if !self.me.notify_props.is_object() {
+            return;
+        }
+        for (k, v) in props {
+            self.me.notify_props[*k] = json!(v);
+        }
+        let body = json!({"notify_props": self.me.notify_props});
+        self.spawn(move |api| {
+            api.send_json(reqwest::Method::PUT, "users/me/patch", &body).map(|_| Ev::Info(String::new())).unwrap_or_else(err_ev)
+        });
+    }
+
     /// The window came to the front: messages that arrived in the open channel while it was in
     /// the background are now on screen, so they count as read (as in the web app).
     pub fn window_focused(&mut self) {
@@ -1483,6 +1508,21 @@ mod tests {
         s.apply(Ev::Ws(json!({"event": "channel_viewed", "data": {"channel_id": "random"}})), true);
         assert_eq!(s.total_mentions(), 0);
         assert!(!s.any_unread());
+    }
+
+    /// The notification sound follows the user's server settings, Bing when none is chosen.
+    #[test]
+    fn notification_sound_setting() {
+        let mut s = session();
+        s.set_notify_props(&[("desktop_sound", "false")]);
+        assert_eq!(s.notification_sound().as_deref(), Some("Bing"), "settings not loaded: nothing sent or changed");
+        s.me.notify_props = json!({"desktop": "mention", "desktop_sound": "true"});
+        assert_eq!(s.notification_sound().as_deref(), Some("Bing"));
+        s.set_notify_props(&[("desktop_sound", "true"), ("desktop_notification_sound", "Ripple")]);
+        assert_eq!(s.notification_sound().as_deref(), Some("Ripple"));
+        assert_eq!(s.me.notify_props["desktop"], "mention", "other settings kept");
+        s.set_notify_props(&[("desktop_sound", "false")]);
+        assert_eq!(s.notification_sound(), None);
     }
 
     /// A message that came while the window was in the background is read once the window

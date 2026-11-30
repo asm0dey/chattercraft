@@ -1,0 +1,4 @@
+bing.mp3, crackle.mp3, down.mp3, hello.mp3, ripple.mp3 and upstairs.mp3 are copied unchanged
+from https://github.com/mattermost/mattermost (webapp/channels/src/sounds/).
+Copyright Mattermost, Inc. Licensed under the Apache License, Version 2.0
+(files under webapp/ in that repository): http://www.apache.org/licenses/LICENSE-2.0

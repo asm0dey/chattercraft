@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # ALSA headers for notification sounds
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       # "release" in the key: the first Linux cache was saved before there was a release build,
       # and a cache with the same key is never replaced
       - uses: Swatinem/rust-cache@v2
