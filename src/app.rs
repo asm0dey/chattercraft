@@ -1011,6 +1011,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    // runs before each frame and also while the window is minimized or hidden,
+    // so messages, unread counts, the badge and notifications keep coming
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events(ctx);
+        self.update_title(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.pending_keys.is_empty() {
@@ -1018,8 +1025,6 @@ impl eframe::App for App {
             ctx.input_mut(|i| i.events.extend(keys));
         }
         self.shortcuts(&ctx);
-        self.process_events(&ctx);
-        self.update_title(&ctx);
         self.screenshot(&ctx);
 
         // the user's Mattermost theme once signed in, as with the original's theme syncing

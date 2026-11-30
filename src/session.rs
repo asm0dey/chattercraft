@@ -6,14 +6,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum Ev {
     LoggedIn(String, User),
     LoginFailed(String),
     /// sign-in choices, whether email sign-in is on, server version, its "Report a problem" link
     LoginOptions(Vec<(String, String)>, bool, String, String),
-    Loaded { me: User, teams: Vec<Team>, channels: Vec<Channel>, members: Vec<Member>, prefs: Vec<Value> },
+    /// `refresh`: a quiet catch-up after the live connection came back, not a first load.
+    Loaded { me: User, teams: Vec<Team>, channels: Vec<Channel>, members: Vec<Member>, prefs: Vec<Value>, refresh: bool },
     Users(Vec<User>),
     Posts(String, Vec<Post>),
     Thread(Vec<Post>),
@@ -108,6 +109,7 @@ pub struct Session {
     pub pin_bottom_until: Option<std::time::Instant>,
     pub error: Option<String>,
     pub ws_up: bool,
+    ws_was_up: bool,
     // sign-in form
     pub login_id: String,
     pub password: String,
@@ -174,6 +176,7 @@ impl Session {
             pin_bottom_until: None,
             error: None,
             ws_up: false,
+            ws_was_up: false,
             login_id: String::new(),
             password: String::new(),
             mfa: String::new(),
@@ -272,7 +275,22 @@ impl Session {
 
     pub fn load(&mut self) {
         self.phase = Phase::Loading;
-        self.spawn(|api| {
+        self.fetch_all(false);
+    }
+
+    /// Fetch what changed while the live connection was down, keeping the screen as it is.
+    fn catch_up(&mut self) {
+        self.fetch_all(true);
+        if let Some(cid) = self.channel.clone() {
+            self.spawn(move |api| api.posts(&cid).map(|p| Ev::Posts(cid.clone(), p)).unwrap_or_else(err_ev));
+        }
+        if let Some(r) = self.thread.clone() {
+            self.spawn(move |api| api.thread(&r).map(Ev::Thread).unwrap_or_else(err_ev));
+        }
+    }
+
+    fn fetch_all(&mut self, refresh: bool) {
+        self.spawn(move |api| {
             let run = || -> Result<Ev, ApiError> {
                 let me = api.me()?;
                 let teams = api.teams()?;
@@ -288,7 +306,7 @@ impl Session {
                     members.extend(api.members(&t.id)?);
                 }
                 let prefs = api.get::<Vec<Value>>("users/me/preferences").unwrap_or_default();
-                Ok(Ev::Loaded { me, teams, channels, members, prefs })
+                Ok(Ev::Loaded { me, teams, channels, members, prefs, refresh })
             };
             run().unwrap_or_else(err_ev)
         });
@@ -315,6 +333,7 @@ impl Session {
         self.stop_ws();
         let alive = Arc::new(AtomicBool::new(true));
         self.ws_alive = Some(alive.clone());
+        self.ws_was_up = false;
         let (url, token, bus, sid) = (self.api.websocket_url(), self.token().unwrap_or_default(), self.bus.clone(), self.sid);
         std::thread::spawn(move || websocket_loop(url, token, alive, bus, sid));
     }
@@ -922,13 +941,20 @@ impl Session {
                 self.sso = sso;
                 self.email_login = email;
             }
-            Ev::Loaded { me, teams, channels, members, prefs } => {
+            Ev::Loaded { me, teams, channels, members, prefs, refresh } => {
                 self.merge_prefs(prefs);
                 self.me = me.clone();
                 self.users.insert(me.id.clone(), me);
                 self.teams = teams;
                 self.channels = channels;
                 self.members = members.into_iter().map(|m| (m.channel_id.clone(), m)).collect();
+                if refresh {
+                    // the open channel was read on screen while the connection was down
+                    if let Some(c) = self.channel.clone().filter(|_| focused_here) {
+                        self.mark_viewed(&c);
+                    }
+                    return None;
+                }
                 self.phase = Phase::Ready;
                 self.expired = false;
                 self.error = None;
@@ -1025,7 +1051,14 @@ impl Session {
                     self.thread = None;
                 }
             }
-            Ev::WsUp(up) => self.ws_up = up,
+            Ev::WsUp(up) => {
+                // a reconnect, not the first connect: events sent meanwhile were missed
+                if up && self.ws_was_up {
+                    self.catch_up();
+                }
+                self.ws_was_up |= up;
+                self.ws_up = up;
+            }
             Ev::Expired => {
                 self.expired = true;
                 self.stop_ws();
@@ -1061,7 +1094,7 @@ impl Session {
                     c.total_msg_count += 1;
                 } else {
                     // a new channel or DM appeared: refresh the lists
-                    self.load();
+                    self.fetch_all(true);
                     return None;
                 }
                 let viewing = focused_here && self.channel.as_deref() == Some(&cid);
@@ -1151,6 +1184,9 @@ impl Drop for Session {
     }
 }
 
+const WS_PING_EVERY: Duration = Duration::from_secs(30);
+const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
+
 fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, sid: u64) {
     use tungstenite::client::IntoClientRequest;
     use tungstenite::{Message, stream::MaybeTlsStream};
@@ -1178,8 +1214,25 @@ fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, 
                 drop(n);
                 let _ = ws.send(Message::text(auth.to_string()));
                 bus.send(sid, Ev::WsUp(true));
+                // A connection lost to sleep or a network change can stay silently open forever,
+                // so ping it and give up when nothing at all comes back.
+                let mut last_rx = Instant::now();
+                let mut last_ping = Instant::now();
                 while alive.load(Ordering::Relaxed) {
-                    match ws.read() {
+                    if last_rx.elapsed() > WS_DEAD_AFTER {
+                        break;
+                    }
+                    if last_ping.elapsed() > WS_PING_EVERY {
+                        last_ping = Instant::now();
+                        if ws.send(Message::Ping(Vec::new().into())).is_err() {
+                            break;
+                        }
+                    }
+                    let msg = ws.read();
+                    if msg.is_ok() {
+                        last_rx = Instant::now();
+                    }
+                    match msg {
                         Ok(Message::Text(t)) => {
                             if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
                                 if v.get("event").is_some() {
@@ -1243,6 +1296,27 @@ mod tests {
         Ev::Ws(json!({"event": "posted", "data": {
             "post": p.to_string(), "channel_type": kind, "sender_name": format!("@{sender}"),
             "channel_display_name": "Random", "mentions": serde_json::to_string(mentions).unwrap()}}))
+    }
+
+    /// After the live connection comes back, missed messages show up as unread counts
+    /// without moving the person away from the channel they're reading.
+    #[test]
+    fn reconnect_catches_up_quietly() {
+        let mut s = session();
+        s.apply(Ev::WsUp(true), true);
+        s.apply(Ev::WsUp(false), true);
+        assert!(!s.ws_up);
+        s.apply(Ev::WsUp(true), true);
+        assert!(s.ws_up);
+        let mut channels = s.channels.clone();
+        channels[1].total_msg_count = 9;
+        let members: Vec<Member> = s.members.values().cloned().collect();
+        let (me, teams) = (s.me.clone(), s.teams.clone());
+        s.apply(Ev::Loaded { me, teams, channels, members, prefs: vec![], refresh: true }, true);
+        assert_eq!(s.channel.as_deref(), Some("general"));
+        assert_eq!(s.phase, Phase::Ready);
+        assert!(s.unread(&s.channels[1].clone()));
+        assert!(s.ws_alive.is_none(), "a catch-up doesn't open a second live connection");
     }
 
     #[test]
