@@ -91,6 +91,10 @@ pub struct Session {
     pub thread: Option<String>,
     pub drafts: HashMap<String, String>,
     pub thread_draft: String,
+    /// Who is typing where: (channel, thread root or "", user) → when the last "typing" event came.
+    typing: HashMap<(String, String, String), Instant>,
+    /// When this app last told the server the person is typing.
+    typed_at: Option<Instant>,
     /// post whose action bar is showing
     pub hovered: Option<String>,
     /// profile card: user id or username, and where it was clicked
@@ -166,6 +170,8 @@ impl Session {
             thread: None,
             drafts: HashMap::new(),
             thread_draft: String::new(),
+            typing: HashMap::new(),
+            typed_at: None,
             hovered: None,
             profile: None,
             editing: None,
@@ -362,6 +368,36 @@ impl Session {
 
     pub fn user_name(&self, id: &str) -> String {
         self.users.get(id).map(|u| u.username.clone()).unwrap_or_else(|| "someone".into())
+    }
+
+    /// "alice is typing...", "alice and bob are typing..." for a channel (`root` "") or a thread,
+    /// as the web app shows under its message box. A "typing" event lasts 5 seconds.
+    pub fn typing_text(&self, channel: &str, root: &str) -> Option<String> {
+        let mut names: Vec<String> = self
+            .typing
+            .iter()
+            .filter(|((c, r, _), at)| c == channel && r == root && at.elapsed() < TYPING_LASTS)
+            .map(|((_, _, u), _)| self.user_name(u))
+            .collect();
+        names.sort();
+        let last = names.pop()?;
+        Some(match names.len() {
+            0 => format!("{last} is typing..."),
+            _ => format!("{} and {last} are typing...", names.join(", ")),
+        })
+    }
+
+    /// Tell the server the person is typing, at most every few seconds (as the web app does).
+    pub fn typed(&mut self, channel: &str, root: &str) {
+        if self.typed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        self.typed_at = Some(Instant::now());
+        let (me, body) = (self.me.id.clone(), json!({"channel_id": channel, "parent_id": root}));
+        self.spawn(move |api| {
+            let _ = api.post::<Value>(&format!("users/{me}/typing"), &body);
+            Ev::Info(String::new())
+        });
     }
 
     pub fn channel_title(&self, c: &Channel) -> String {
@@ -1082,9 +1118,20 @@ impl Session {
         let data = &v["data"];
         let post_of = |d: &Value| d["post"].as_str().and_then(|s| serde_json::from_str::<Post>(s).ok());
         match event {
+            "typing" => {
+                let (cid, user) = (v["broadcast"]["channel_id"].as_str()?, data["user_id"].as_str()?);
+                if user != self.me.id {
+                    self.want_users([user.to_string()]);
+                    let root = data["parent_id"].as_str().unwrap_or_default();
+                    self.typing.insert((cid.into(), root.into(), user.into()), Instant::now());
+                    // wake up again to take the line away when nobody types any more
+                    self.bus.ctx.request_repaint_after(TYPING_LASTS);
+                }
+            }
             "posted" => {
                 let p = post_of(data)?;
                 let cid = p.channel_id.clone();
+                self.typing.retain(|(c, _, u), at| !(c == &cid && u == &p.user_id) && at.elapsed() < TYPING_LASTS);
                 let mine = p.user_id == self.me.id;
                 self.want_users([p.user_id.clone()]);
                 let sender = data["sender_name"].as_str().unwrap_or_default().trim_start_matches('@').to_string();
@@ -1184,6 +1231,7 @@ impl Drop for Session {
     }
 }
 
+const TYPING_LASTS: Duration = Duration::from_secs(5);
 const WS_PING_EVERY: Duration = Duration::from_secs(30);
 const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
 
@@ -1296,6 +1344,28 @@ mod tests {
         Ev::Ws(json!({"event": "posted", "data": {
             "post": p.to_string(), "channel_type": kind, "sender_name": format!("@{sender}"),
             "channel_display_name": "Random", "mentions": serde_json::to_string(mentions).unwrap()}}))
+    }
+
+    /// "bob is typing..." shows under the box of the channel (or thread) he types in,
+    /// and goes away once his message arrives.
+    #[test]
+    fn shows_who_is_typing() {
+        let mut s = session();
+        for n in ["bob", "carol"] {
+            s.users.insert(n.into(), User { id: n.into(), username: n.into(), ..Default::default() });
+        }
+        let typing = |user: &str, root: &str| Ev::Ws(json!({"event": "typing", "data": {"user_id": user, "parent_id": root}, "broadcast": {"channel_id": "general"}}));
+        assert_eq!(s.typing_text("general", ""), None);
+        s.apply(typing("bob", ""), true);
+        s.apply(typing("me", ""), true);
+        assert_eq!(s.typing_text("general", "").as_deref(), Some("bob is typing..."));
+        assert_eq!(s.typing_text("random", ""), None);
+        s.apply(typing("carol", ""), true);
+        assert_eq!(s.typing_text("general", "").as_deref(), Some("bob and carol are typing..."));
+        s.apply(typing("bob", "root1"), true);
+        assert_eq!(s.typing_text("general", "root1").as_deref(), Some("bob is typing..."));
+        s.apply(posted(post("p1", "general", "carol", "", "hi"), "O", &[], "carol"), true);
+        assert_eq!(s.typing_text("general", "").as_deref(), Some("bob is typing..."));
     }
 
     /// After the live connection comes back, missed messages show up as unread counts

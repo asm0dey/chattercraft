@@ -739,16 +739,24 @@ impl App {
                 let cid = s.channel.clone().unwrap_or_default();
                 let posts: Vec<&Post> = s.posts.get(&cid).map(|v| v.iter().filter(|p| p.id == root || p.root_id == root).collect()).unwrap_or_default();
                 let ctrl = ctrl_send(s, &s.thread_draft);
+                let typing = s.typing_text(&cid, &root);
+                let mut typed = false;
                 egui::Panel::bottom("thread_composer").show(ui, |ui| {
                     ui.add_space(6.0);
+                    let before = s.thread_draft.len();
                     if composer(ui, "thread_box", &mut s.thread_draft, "Reply to this thread...", ctrl) {
                         actions.push(Action::Send(cid.clone(), std::mem::take(&mut s.thread_draft), root.clone()));
+                    } else if s.thread_draft.len() != before {
+                        typed = true;
                     }
-                    ui.add_space(6.0);
+                    typing_line(ui, typing);
                 });
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     post_list(ui, s, &posts, false, &mut actions);
                 });
+                if typed {
+                    s.typed(&cid, &root);
+                }
             });
         }
 
@@ -787,9 +795,13 @@ impl App {
         egui::Panel::bottom("composer").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
             let ctrl = ctrl_send(s, s.drafts.get(&cid).map(String::as_str).unwrap_or(""));
             let draft = s.drafts.entry(cid.clone()).or_default();
+            let before = draft.len();
             if composer(ui, "main_box", draft, &format!("Write to {title}"), ctrl) {
                 actions.push(Action::Send(cid.clone(), std::mem::take(draft), String::new()));
+            } else if draft.len() != before {
+                s.typed(&cid, "");
             }
+            typing_line(ui, s.typing_text(&cid, ""));
         });
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
             let posts: Vec<&Post> = s.posts.get(&cid).map(|v| v.iter().collect()).unwrap_or_default();
@@ -1293,6 +1305,12 @@ fn channel_menu(ui: &mut egui::Ui, s: &Session, c: &crate::api::Channel, actions
 
 /// Message box like the web app's: the text on top, a formatting toolbar and a send button below.
 /// Enter sends and Shift+Enter makes a new line; with `ctrl_send` it's Ctrl+Enter that sends.
+/// "alice is typing..." under a message box; the line stays when empty so the box doesn't jump.
+fn typing_line(ui: &mut egui::Ui, text: Option<String>) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text.unwrap_or_else(|| " ".into())).size(12.0).italics().weak());
+}
+
 fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_send: bool) -> bool {
     let id = Id::unique(id);
     let focused = ui.memory(|m| m.has_focus(id));
