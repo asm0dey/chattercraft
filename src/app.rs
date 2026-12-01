@@ -1432,6 +1432,17 @@ fn fmt_time(ms: i64, h24: bool) -> (String, String) {
     }
 }
 
+/// A line across the message list with a label in the middle: a day, or "New Messages".
+fn separator(ui: &mut egui::Ui, label: String, text: Color32, line: egui::Stroke) {
+    ui.add_space(10.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, line);
+    let g = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), text);
+    let bg = egui::Rect::from_center_size(r.center(), g.size() + Vec2::new(20.0, 4.0));
+    ui.painter().rect_filled(bg, 10, ui.visuals().panel_fill);
+    ui.painter().galley(bg.center() - g.size() / 2.0, g, Color32::PLACEHOLDER);
+}
+
 fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, actions: &mut Vec<Action>) {
     let mut prev: Option<&Post> = None;
     let mut last_day = String::new();
@@ -1439,6 +1450,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
     let today = fmt_time(chrono::Utc::now().timestamp_millis(), h24).1;
     let hide_join_leave = s.hide_join_leave();
     let click_to_reply = s.pref("display_settings", "click_to_reply") != Some("false");
+    let mut new_since = s.new_messages.as_ref().filter(|(c, _)| s.channel.as_ref() == Some(c)).map(|(_, t)| *t);
     for p in posts {
         // replies live in their thread, as with the web app's collapsed reply threads
         if p.delete_at > 0 || (center && !p.root_id.is_empty()) || (hide_join_leave && is_join_leave(&p.kind)) {
@@ -1446,16 +1458,13 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
         }
         let (time, day) = fmt_time(p.create_at, h24);
         if day != last_day {
-            ui.add_space(10.0);
             let label = if day == today { "Today".to_string() } else { day.clone() };
-            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
-            let line = ui.visuals().widgets.noninteractive.bg_stroke;
-            ui.painter().hline(r.x_range(), r.center().y, line);
-            let g = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), ui.visuals().strong_text_color());
-            let bg = egui::Rect::from_center_size(r.center(), g.size() + Vec2::new(20.0, 4.0));
-            ui.painter().rect_filled(bg, 10, ui.visuals().panel_fill);
-            ui.painter().galley(bg.center() - g.size() / 2.0, g, Color32::PLACEHOLDER);
+            separator(ui, label, ui.visuals().strong_text_color(), ui.visuals().widgets.noninteractive.bg_stroke);
             last_day = day;
+            prev = None;
+        }
+        if center && new_since.take_if(|t| p.create_at > *t && p.user_id != s.me.id).is_some() {
+            separator(ui, "New Messages".into(), th().separator, egui::Stroke::new(1.0, th().separator));
             prev = None;
         }
         let system = p.kind.starts_with("system_");

@@ -91,6 +91,9 @@ pub struct Session {
     pub thread: Option<String>,
     pub drafts: HashMap<String, String>,
     pub thread_draft: String,
+    /// (channel, last read time) when the channel was opened with unread messages: the
+    /// "New Messages" line goes above the first later post, and stays while the channel is open.
+    pub new_messages: Option<(String, i64)>,
     /// Who is typing where: (channel, thread root or "", user) → when the last "typing" event came.
     typing: HashMap<(String, String, String), Instant>,
     /// When this app last told the server the person is typing.
@@ -170,6 +173,7 @@ impl Session {
             thread: None,
             drafts: HashMap::new(),
             thread_draft: String::new(),
+            new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
             hovered: None,
@@ -687,6 +691,8 @@ impl Session {
             crate::config::LastOpen::remember(&self.url, team, id);
         }
         self.thread = None;
+        self.new_messages = None;
+        self.note_new_messages(id);
         let cid = id.to_string();
         self.spawn(move |api| api.posts(&cid).map(|p| Ev::Posts(cid.clone(), p)).unwrap_or_else(err_ev));
         self.mark_viewed(id);
@@ -723,6 +729,18 @@ impl Session {
         if let Some(c) = self.current_channel().filter(|c| self.unread(c) || self.mentions(c) > 0) {
             let id = c.id.clone();
             self.mark_viewed(&id);
+        }
+    }
+
+    /// Remember where the unread messages of a channel start, unless already noted for it.
+    fn note_new_messages(&mut self, id: &str) {
+        if self.new_messages.as_ref().is_some_and(|(c, _)| c == id) {
+            return;
+        }
+        if let (Some(c), Some(m)) = (self.channels.iter().find(|c| c.id == id), self.members.get(id)) {
+            if self.unread(c) {
+                self.new_messages = Some((id.to_string(), m.last_viewed_at));
+            }
         }
     }
 
@@ -1179,6 +1197,14 @@ impl Session {
                     return None;
                 }
                 let viewing = focused_here && self.channel.as_deref() == Some(&cid);
+                if !viewing && !mine && self.channel.as_deref() == Some(&cid) {
+                    // read up to here; the line shows above this message when the window is back
+                    if let Some(m) = self.members.get(&cid) {
+                        if self.new_messages.as_ref().is_none_or(|(c, _)| c != &cid) {
+                            self.new_messages = Some((cid.clone(), m.last_viewed_at));
+                        }
+                    }
+                }
                 if mine || viewing {
                     if let Some(m) = self.members.get_mut(&cid) {
                         m.msg_count += 1;
@@ -1523,6 +1549,23 @@ mod tests {
         assert_eq!(s.me.notify_props["desktop"], "mention", "other settings kept");
         s.set_notify_props(&[("desktop_sound", "false")]);
         assert_eq!(s.notification_sound(), None);
+    }
+
+    /// Opening a channel with unread messages notes where they start; a read channel has no line.
+    #[test]
+    fn new_messages_line() {
+        let mut s = session();
+        s.members.get_mut("random").unwrap().msg_count = 3;
+        s.members.get_mut("random").unwrap().last_viewed_at = 500;
+        s.open_channel("random");
+        assert_eq!(s.new_messages, Some(("random".into(), 500)));
+        assert!(!s.any_unread(), "opening it reads it");
+        s.open_channel("general");
+        assert_eq!(s.new_messages, None);
+        // a message while the window is in the background marks the open channel too
+        s.members.get_mut("general").unwrap().last_viewed_at = 700;
+        s.apply(posted(post("p9", "general", "bob", "", "hi"), "O", &[], "bob"), false);
+        assert_eq!(s.new_messages, Some(("general".into(), 700)));
     }
 
     /// A message that came while the window was in the background is read once the window
