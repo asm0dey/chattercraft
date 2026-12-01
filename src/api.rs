@@ -592,7 +592,15 @@ pub(crate) fn local_test_users() -> (Api, User, User) {
     if anon.login("alice", PW, "").is_err() {
         let _ = anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW}));
     }
-    let (token, me) = anon.login("alice", PW, "").expect("login");
+    let mut login = anon.login("alice", PW, "");
+    for _ in 0..20 {
+        if login.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        login = anon.login("alice", PW, "");
+    }
+    let (token, me) = login.expect("login");
     let api = Api::new(URL, Some(token));
     if api.user_by_username("bob").is_err() {
         let _ = api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW}));
