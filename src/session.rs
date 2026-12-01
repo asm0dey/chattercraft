@@ -799,7 +799,7 @@ impl Session {
         self.spawn(move |api| {
             // the picture viewer gets a sharper copy than a message does
             let (w, h) = if key.starts_with("full:") { (2560, 1600) } else { (960, 720) };
-            let img = api.image_bytes(&key).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
+            let img = api.image_bytes(&key).ok().and_then(|b| decode_image(&b)).map(|i| {
                 let i = i.thumbnail(w, h).to_rgba8();
                 egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
             });
@@ -1297,6 +1297,17 @@ impl Drop for Session {
     }
 }
 
+/// Decode a picture upright: phone photos keep the camera's sideways pixels plus an EXIF
+/// "rotate me" tag, which browsers obey and `image::load_from_memory` doesn't.
+fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut dec = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let turn = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    img.apply_orientation(turn);
+    Some(img)
+}
+
 const TYPING_LASTS: Duration = Duration::from_secs(5);
 const WS_PING_EVERY: Duration = Duration::from_secs(30);
 const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
@@ -1566,6 +1577,20 @@ mod tests {
         s.members.get_mut("general").unwrap().last_viewed_at = 700;
         s.apply(posted(post("p9", "general", "bob", "", "hi"), "O", &[], "bob"), false);
         assert_eq!(s.new_messages, Some(("general".into(), 700)));
+    }
+
+    /// A sideways phone photo (EXIF orientation 6, "rotate 90° clockwise") comes out upright.
+    #[test]
+    fn photos_follow_their_exif_orientation() {
+        use image::ImageEncoder;
+        // minimal EXIF: little-endian TIFF header, one IFD entry Orientation (0x0112) = 6
+        let exif = [b"II*\0".as_slice(), &[8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let mut jpeg = vec![];
+        let mut enc = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        enc.set_exif_metadata(exif).unwrap();
+        enc.write_image(&vec![128u8; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8).unwrap();
+        let img = decode_image(&jpeg).unwrap();
+        assert_eq!((img.width(), img.height()), (20, 40));
     }
 
     /// A message that came while the window was in the background is read once the window
