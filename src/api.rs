@@ -588,13 +588,14 @@ pub(crate) fn local_test_users() -> (Api, User, User) {
     const URL: &str = "http://127.0.0.1:8065";
     const PW: &str = "Passw0rd!123";
     let anon = Api::new(URL, None);
+    // tests run side by side: another one may have just made them, so a failed create is fine
     if anon.login("alice", PW, "").is_err() {
-        anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW})).expect("create alice");
+        let _ = anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW}));
     }
     let (token, me) = anon.login("alice", PW, "").expect("login");
     let api = Api::new(URL, Some(token));
     if api.user_by_username("bob").is_err() {
-        api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW})).expect("create bob");
+        let _ = api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW}));
     }
     let bob = api.user_by_username("bob").unwrap();
     (api, me, bob)
