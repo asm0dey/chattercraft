@@ -35,6 +35,9 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 - Favorite, mute, mark as unread, copy link, add members, leave, and close direct messages.
 - Open a channel in a new tab; Back and Forward through the channels you visited.
 - Start a direct message from someone's profile card.
+- Calls (with the Calls plugin): "Start call" or "Join call" in the channel header, who is in a
+  call, and call messages with a Join button. The call itself opens in your browser; audio
+  inside this app isn't built yet.
 
 **Desktop**
 - Notifications for direct messages and mentions, with the same six sounds as Mattermost
@@ -45,7 +48,7 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
   and tabs.
 
 **Not yet:** search, the Threads and Drafts views, sending files, forwarding messages, sidebar
-categories you made, online status dots, editing your profile, calls and plugins.
+categories you made, online status dots, editing your profile, calls inside the app, and plugins.
 
 ## Linux
     sh install-linux.sh

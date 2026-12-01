@@ -781,23 +781,34 @@ impl App {
             .unwrap_or_default();
 
         egui::Panel::top("channel_header").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                match kind.as_str() {
-                    "D" => {
-                        avatar(ui, s, &other, 26.0, &mut actions);
+            // the call button keeps its place at the right; the channel header text gives way
+            let mut call_actions = vec![];
+            egui::Sides::new().height(28.0).shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    match kind.as_str() {
+                        "D" => {
+                            avatar(ui, s, &other, 26.0, &mut actions);
+                        }
+                        "O" | "P" => {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                            paint_channel_icon(ui.painter(), r.center(), kind == "P", faded(th().center_text, 0.64));
+                        }
+                        _ => {}
                     }
-                    "O" | "P" => {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                        paint_channel_icon(ui.painter(), r.center(), kind == "P", faded(th().center_text, 0.64));
+                    ui.label(RichText::new(&title).strong().family(crate::markdown::bold()).size(17.0));
+                    if !header.is_empty() {
+                        ui.separator();
+                        ui.add(egui::Label::new(RichText::new(header.replace('\n', " ")).weak()).truncate());
                     }
-                    _ => {}
-                }
-                ui.label(RichText::new(&title).strong().family(crate::markdown::bold()).size(17.0));
-                if !header.is_empty() {
-                    ui.separator();
-                    ui.add(egui::Label::new(RichText::new(header.replace('\n', " ")).weak()).truncate());
-                }
-            });
+                },
+                |ui| {
+                    if s.calls_on {
+                        call_button(ui, s, &cid, &mut call_actions);
+                    }
+                },
+            );
+            actions.extend(call_actions);
         });
         egui::Panel::bottom("composer").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
             let ctrl = ctrl_send(s, s.drafts.get(&cid).map(String::as_str).unwrap_or(""));
@@ -1509,7 +1520,9 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
                         ui.label(RichText::new(&time).small().weak());
                     });
                 }
-                if system {
+                if p.kind == "custom_calls" {
+                    call_card(ui, s, p);
+                } else if system {
                     ui.add(egui::Label::new(RichText::new(&p.message).italics().weak()).wrap().selectable(true));
                 } else if !p.message.is_empty() {
                     let mut draw_emoji = |ui: &mut egui::Ui, name: &str| match emoji_image(s, name, 20.0, actions) {
@@ -2158,6 +2171,76 @@ fn gear_button(ui: &mut egui::Ui, color: Color32) -> egui::Response {
 }
 
 /// A user's profile picture (round), with coloured initials until it loads. Clickable.
+/// A telephone handset, as the web app's call icons.
+fn paint_phone(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    use std::f32::consts::PI;
+    let pts: Vec<egui::Pos2> = (0..=12).map(|i| {
+        let a = PI * (1.05 + 0.9 * i as f32 / 12.0);
+        c + Vec2::new(a.cos(), a.sin()) * 6.0 + Vec2::new(0.0, 3.0)
+    }).collect();
+    p.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.4, color)));
+    for e in [pts[0], pts[12]] {
+        p.circle_filled(e + Vec2::new(0.0, 0.5), 2.4, color);
+    }
+}
+
+/// "Start call", or "Join call" with who is in it, at the right of the channel header. Both open
+/// the call in the browser: this app has no audio calling of its own yet.
+fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<Action>) {
+    let Some(link) = s.call_link(channel) else { return };
+    let people: Vec<&String> = s.calls.get(channel).map(|v| v.iter().filter(|u| !u.is_empty()).collect()).unwrap_or_default();
+    let ongoing = s.calls.contains_key(channel);
+    let label = if ongoing { "Join call" } else { "Start call" };
+    let color = if ongoing { th().button_text } else { th().link };
+    let fill = if ongoing { th().online } else { Color32::TRANSPARENT };
+    let b = egui::Button::new(RichText::new(format!("     {label}")).color(color).size(14.0)).fill(fill).stroke(egui::Stroke::NONE);
+    let r = ui.add(b).on_hover_text(if ongoing { "Opens the call in your browser" } else { "Starts a call in your browser" });
+    paint_phone(ui.painter(), r.rect.left_center() + Vec2::new(14.0, 0.0), color);
+    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+    }
+    for u in people.iter().take(3).rev() {
+        avatar(ui, s, u, 22.0, actions).on_hover_text(s.user_name(u));
+    }
+    if people.len() > 3 {
+        ui.label(RichText::new(format!("+{}", people.len() - 3)).weak());
+    }
+}
+
+/// A call message: when it started and, once over, how long it lasted; "Join" while it's on.
+fn call_card(ui: &mut egui::Ui, s: &Session, p: &Post) {
+    let (start, end) = (p.props["start_at"].as_i64().unwrap_or(p.create_at), p.props["end_at"].as_i64().unwrap_or(0));
+    let on = end == 0 && s.calls.contains_key(&p.channel_id);
+    egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(6).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 16.0, if on { th().online } else { faded(th().center_text, 0.16) });
+            paint_phone(ui.painter(), r.center(), if on { Color32::WHITE } else { th().center_text });
+            ui.vertical(|ui| {
+                let h24 = s.clock_24h();
+                if on {
+                    ui.label(RichText::new(format!("{} started a call", s.user_name(&p.user_id))).strong().family(crate::markdown::bold()));
+                    ui.label(RichText::new(format!("Started at {}", fmt_time(start, h24).0)).small().weak());
+                } else {
+                    ui.label(RichText::new("Call ended").strong().family(crate::markdown::bold()));
+                    let mins = ((end.max(start) - start) / 60_000).max(1);
+                    let lasted = if end > 0 { format!("Lasted {mins} minute{}", if mins == 1 { "" } else { "s" }) } else { String::new() };
+                    ui.label(RichText::new(format!("Started at {}  {lasted}", fmt_time(start, h24).0)).small().weak());
+                }
+            });
+            if on {
+                if let Some(link) = s.call_link(&p.channel_id) {
+                    ui.add_space(16.0);
+                    let b = egui::Button::new(RichText::new("Join call").color(th().button_text)).fill(th().online);
+                    if ui.add(b).on_hover_text("Opens the call in your browser").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn avatar(ui: &mut egui::Ui, s: &Session, user_id: &str, size: f32, actions: &mut Vec<Action>) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     paint_avatar(ui, s, user_id, r, actions);

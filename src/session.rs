@@ -31,6 +31,8 @@ pub enum Ev {
     Expired,
     Error(String),
     Info(String),
+    /// Calls: who is in a call per channel; `all` replaces everything known (the plugin is on).
+    Calls { all: bool, list: Vec<(String, Vec<String>)> },
 }
 
 pub struct Msg {
@@ -91,6 +93,10 @@ pub struct Session {
     pub thread: Option<String>,
     pub drafts: HashMap<String, String>,
     pub thread_draft: String,
+    /// The server has the Calls plugin.
+    pub calls_on: bool,
+    /// Channels with a call going on → who is in it.
+    pub calls: HashMap<String, Vec<String>>,
     /// (channel, last read time) when the channel was opened with unread messages: the
     /// "New Messages" line goes above the first later post, and stays while the channel is open.
     pub new_messages: Option<(String, i64)>,
@@ -173,6 +179,8 @@ impl Session {
             thread: None,
             drafts: HashMap::new(),
             thread_draft: String::new(),
+            calls_on: false,
+            calls: HashMap::new(),
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -300,6 +308,12 @@ impl Session {
     }
 
     fn fetch_all(&mut self, refresh: bool) {
+        self.spawn(|api| {
+            // shortcut: no Calls plugin (or an error) just means no call buttons
+            let Ok(list) = api.plugin_get(&format!("{CALLS}/channels")) else { return Ev::Info(String::new()) };
+            let list = list.as_array().map(|a| a.iter().filter_map(|c| Some((c["channel_id"].as_str()?.to_string(), call_users(&c["call"])))).collect());
+            Ev::Calls { all: true, list: list.unwrap_or_default() }
+        });
         self.spawn(move |api| {
             let run = || -> Result<Ev, ApiError> {
                 let me = api.me()?;
@@ -1139,6 +1153,20 @@ impl Session {
                     self.thread = None;
                 }
             }
+            Ev::Calls { all, list } => {
+                if all {
+                    self.calls_on = true;
+                    self.calls.clear();
+                }
+                for (cid, users) in list {
+                    if users.is_empty() {
+                        self.calls.remove(&cid);
+                    } else {
+                        self.want_users(users.clone());
+                        self.calls.insert(cid, users);
+                    }
+                }
+            }
             Ev::WsUp(up) => {
                 // a reconnect, not the first connect: events sent meanwhile were missed
                 if up && self.ws_was_up {
@@ -1170,6 +1198,14 @@ impl Session {
         let data = &v["data"];
         let post_of = |d: &Value| d["post"].as_str().and_then(|s| serde_json::from_str::<Post>(s).ok());
         match event {
+            // something changed about a call (started, ended, someone joined or left): ask again
+            e if e.starts_with("custom_com.mattermost.calls_") => {
+                let cid = v["broadcast"]["channel_id"].as_str().or(data["channelID"].as_str()).filter(|c| !c.is_empty())?.to_string();
+                self.spawn(move |api| match api.plugin_get(&format!("{CALLS}/{cid}")) {
+                    Ok(c) => Ev::Calls { all: false, list: vec![(cid, call_users(&c["call"]))] },
+                    Err(_) => Ev::Info(String::new()),
+                });
+            }
             "typing" => {
                 let (cid, user) = (v["broadcast"]["channel_id"].as_str()?, data["user_id"].as_str()?);
                 if user != self.me.id {
@@ -1306,6 +1342,31 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut img = image::DynamicImage::from_decoder(dec).ok()?;
     img.apply_orientation(turn);
     Some(img)
+}
+
+const CALLS: &str = "com.mattermost.calls";
+
+/// Who is in a call, from the Calls plugin's channel state (`sessions` since 1.0, `users` before).
+fn call_users(call: &Value) -> Vec<String> {
+    let mut v: Vec<String> = match call["sessions"].as_array() {
+        Some(a) => a.iter().filter_map(|s| s["user_id"].as_str().map(String::from)).collect(),
+        None => call["users"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(String::from)).collect()).unwrap_or_default(),
+    };
+    v.dedup();
+    // a call with nobody listed is still a call (its state can lag a moment)
+    if v.is_empty() && call["id"].as_str().is_some_and(|i| !i.is_empty()) {
+        v.push(String::new());
+    }
+    v
+}
+
+impl Session {
+    /// The web app's address for joining (or starting) a call in a channel, which the Calls
+    /// plugin acts on (`?join_call=true`); older plugins just open the channel there.
+    pub fn call_link(&self, channel: &str) -> Option<String> {
+        let team = self.team.as_ref().and_then(|t| self.teams.iter().find(|x| &x.id == t))?;
+        Some(format!("{}/{}/channels/{}?join_call=true", self.url, team.name, channel))
+    }
 }
 
 const TYPING_LASTS: Duration = Duration::from_secs(5);
@@ -1591,6 +1652,23 @@ mod tests {
         enc.write_image(&vec![128u8; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8).unwrap();
         let img = decode_image(&jpeg).unwrap();
         assert_eq!((img.width(), img.height()), (20, 40));
+    }
+
+    /// Calls: who is in a call, from both plugin answer shapes; the join link goes to the web app.
+    #[test]
+    fn calls_state() {
+        assert_eq!(call_users(&json!({"id": "c1", "sessions": [{"user_id": "bob"}, {"user_id": "carol"}]})), ["bob", "carol"]);
+        assert_eq!(call_users(&json!({"id": "c1", "users": ["bob"]})), ["bob"]);
+        assert_eq!(call_users(&json!({"id": "c1", "users": []})), [""], "a call nobody is listed in yet");
+        assert!(call_users(&Value::Null).is_empty(), "no call");
+        let mut s = session();
+        s.teams = vec![serde_json::from_value(json!({"id": "t1", "name": "bsw", "display_name": "BSW"})).unwrap()];
+        s.apply(Ev::Calls { all: true, list: vec![("general".into(), vec!["bob".into()])] }, true);
+        assert!(s.calls_on);
+        assert_eq!(s.calls["general"], ["bob"]);
+        s.apply(Ev::Calls { all: false, list: vec![("general".into(), vec![])] }, true);
+        assert!(s.calls.is_empty(), "the call ended");
+        assert_eq!(s.call_link("general").as_deref(), Some("http://127.0.0.1:9/bsw/channels/general?join_call=true"));
     }
 
     /// A message that came while the window was in the background is read once the window

@@ -173,6 +173,9 @@ pub struct Post {
     pub reply_count: i64,
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// Extra fields by post type (a call's start_at / end_at...).
+    #[serde(default)]
+    pub props: serde_json::Value,
     #[serde(default)]
     pub metadata: PostMeta,
 }
@@ -248,6 +251,15 @@ impl Api {
             r = r.bearer_auth(t).header("X-Requested-With", "XMLHttpRequest");
         }
         r
+    }
+
+    /// GET from a server plugin's own API (`/plugins/<id>/...`).
+    pub fn plugin_get(&self, path: &str) -> R<serde_json::Value> {
+        let mut r = self.http.get(format!("{}/plugins/{}", self.base, path));
+        if let Some(t) = &self.token {
+            r = r.bearer_auth(t).header("X-Requested-With", "XMLHttpRequest");
+        }
+        self.send(r)
     }
 
     fn send<T: DeserializeOwned>(&self, r: reqwest::blocking::RequestBuilder) -> R<T> {
