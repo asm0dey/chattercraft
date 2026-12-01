@@ -20,6 +20,7 @@ jobs:
         image: mattermost/mattermost-preview
         ports:
           - 8065:8065
+          - 8443:8443/udp
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

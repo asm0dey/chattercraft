@@ -35,9 +35,10 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 - Favorite, mute, mark as unread, copy link, add members, leave, and close direct messages.
 - Open a channel in a new tab; Back and Forward through the channels you visited.
 - Start a direct message from someone's profile card.
-- Calls (with the Calls plugin): "Start call" or "Join call" in the channel header, who is in a
-  call, and call messages with a Join button. The call itself opens in your browser; audio
-  inside this app isn't built yet (the plan: [CALLS.md](CALLS.md)).
+- Calls (with the Calls plugin): "Start call", "Join call" or "Leave call" in the channel
+  header, who is in a call, and call messages with a Join button. Joining happens inside the
+  app, with a call bar at the bottom of the sidebar; there's no sound yet, so "Continue in
+  browser" takes the call to your browser to talk (the plan: [CALLS.md](CALLS.md)).
 
 **Desktop**
 - Notifications for direct messages and mentions, with the same six sounds as Mattermost
@@ -80,5 +81,5 @@ app are brought over on first start.
     cargo test
 runs the checks that need nothing else. One more test talks to a real Mattermost server and
 sets it up with sample users and messages: start one with
-`docker run -p 8065:8065 mattermost/mattermost-preview`, then run
-`cargo test -- --include-ignored`. GitHub runs them on every push (Linux, macOS and Windows).
+`docker run -p 8065:8065 -p 8443:8443/udp mattermost/mattermost-preview`, then run
+`cargo test -- --include-ignored` (one of them joins a call there). GitHub runs them on every push (Linux, macOS and Windows).

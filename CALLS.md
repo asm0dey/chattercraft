@@ -44,10 +44,12 @@ the version the Bellsoft server runs (mattermost-plugin-calls v0.29.7: `server/w
 
 ## Steps, each one usable and testable
 
-1. **Signalling only.** Second websocket, join, leave, mute and unmute, and the call bar
-   (who is in the call, who is speaking, mute button, leave button). The server already
-   counts us in the call; nobody hears anything yet. Testable against the local
-   `mattermost/mattermost-preview` server, which ships the Calls plugin.
+1. **In the call (done).** Second websocket, join, leave, and the WebRTC connection through
+   the "calls-dc" data channel; the call bar. Joining alone isn't enough: the server drops a
+   participant whose WebRTC connection doesn't come up within 10 seconds, so this step
+   already does ICE, DTLS and SCTP with str0m. `call::tests::joins_a_call_on_the_local_server`
+   checks it against `mattermost/mattermost-preview` (Calls 1.12; unlicensed, so calls only
+   in direct messages).
 2. **Hear the call.** WebRTC with str0m, answer the server's offers, decode every incoming
    Opus track, mix and play. Test: join from the browser, talk, hear it in the app.
 3. **Speak.** Microphone → resample → Opus 20 ms frames → upstream track. Mute stops sending.

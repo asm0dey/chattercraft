@@ -581,6 +581,25 @@ pub fn validate(input: &str, existing: &[ServerEntry], editing: Option<usize>) -
     }
 }
 
+/// The local test server's alice (signed in) and bob, made on first use: the first account on
+/// a fresh server may sign up without an invite. See `tests::validates_local_server`.
+#[cfg(test)]
+pub(crate) fn local_test_users() -> (Api, User, User) {
+    const URL: &str = "http://127.0.0.1:8065";
+    const PW: &str = "Passw0rd!123";
+    let anon = Api::new(URL, None);
+    if anon.login("alice", PW, "").is_err() {
+        anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW})).expect("create alice");
+    }
+    let (token, me) = anon.login("alice", PW, "").expect("login");
+    let api = Api::new(URL, Some(token));
+    if api.user_by_username("bob").is_err() {
+        api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW})).expect("create bob");
+    }
+    let bob = api.user_by_username("bob").unwrap();
+    (api, me, bob)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,19 +630,9 @@ mod tests {
         assert_eq!(v.status, Status::Insecure, "{v:?}");
         assert_eq!(v.url, URL);
         assert_eq!(validate("127.0.0.1:1", &[], None).status, Status::NotMattermost);
-        let anon = Api::new(URL, None);
-        // the first account on a fresh server may sign up without an invite
-        if anon.login("alice", PW, "").is_err() {
-            anon.post::<Value>("users", &json!({"email": "alice@example.com", "username": "alice", "password": PW})).expect("create alice");
-        }
-        let (token, me) = anon.login("alice", PW, "").expect("login");
+        let (api, me, bob) = super::local_test_users();
         assert_eq!(me.username, "alice");
-        assert!(anon.login("alice", "wrong", "").is_err());
-        let api = Api::new(URL, Some(token));
-        if api.user_by_username("bob").is_err() {
-            api.post::<Value>("users", &json!({"email": "bob@example.com", "username": "bob", "password": PW})).expect("create bob");
-        }
-        let bob = api.user_by_username("bob").unwrap();
+        assert!(Api::new(URL, None).login("alice", "wrong", "").is_err());
         if api.teams().unwrap().is_empty() {
             api.post::<Value>("teams", &json!({"name": "design-studio", "display_name": "Design Studio", "type": "O"})).expect("team");
         }

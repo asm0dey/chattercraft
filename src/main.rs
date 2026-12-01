@@ -4,6 +4,7 @@ use eframe::egui;
 mod api;
 mod app;
 mod badge;
+mod call;
 mod config;
 mod emoji;
 #[cfg(target_os = "macos")]

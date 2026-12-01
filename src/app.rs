@@ -32,6 +32,8 @@ struct ServerForm {
 }
 
 enum Action {
+    JoinCall(String),
+    LeaveCall,
     Team(String),
     Channel(String),
     Thread(String),
@@ -662,6 +664,11 @@ impl App {
                     ui.label(RichText::new(format!("{team_name} ▾")).color(th().sidebar_header_text).family(crate::markdown::bold()).size(18.0))
                         .on_hover_text(format!("Signed in as @{}", s.me.username));
                 });
+                if s.in_call.is_some() {
+                    egui::Panel::bottom("call_bar")
+                        .frame(egui::Frame::new().fill(th().sidebar_header_bg).inner_margin(Margin::symmetric(12, 10)))
+                        .show(ui, |ui| call_bar(ui, s, &mut actions));
+                }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(8.0);
                     let team = s.team.clone().unwrap_or_default();
@@ -1113,6 +1120,8 @@ impl eframe::App for App {
 fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
     for a in actions {
         match a {
+            Action::JoinCall(c) => s.join_call(&c),
+            Action::LeaveCall => s.leave_call(),
             Action::Team(t) => s.select_team(&t),
             Action::Channel(c) => s.open_channel(&c),
             Action::Thread(r) => s.open_thread(&r),
@@ -1521,7 +1530,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
                     });
                 }
                 if p.kind == "custom_calls" {
-                    call_card(ui, s, p);
+                    call_card(ui, s, p, actions);
                 } else if system {
                     ui.add(egui::Label::new(RichText::new(&p.message).italics().weak()).wrap().selectable(true));
                 } else if !p.message.is_empty() {
@@ -2184,20 +2193,24 @@ fn paint_phone(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     }
 }
 
-/// "Start call", or "Join call" with who is in it, at the right of the channel header. Both open
-/// the call in the browser: this app has no audio calling of its own yet.
+/// "Start call", "Join call" with who is in it, or "Leave call", at the right of the channel
+/// header. The call runs inside the app (no sound yet, see CALLS.md).
 fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<Action>) {
-    let Some(link) = s.call_link(channel) else { return };
     let people: Vec<&String> = s.calls.get(channel).map(|v| v.iter().filter(|u| !u.is_empty()).collect()).unwrap_or_default();
     let ongoing = s.calls.contains_key(channel);
-    let label = if ongoing { "Join call" } else { "Start call" };
-    let color = if ongoing { th().button_text } else { th().link };
-    let fill = if ongoing { th().online } else { Color32::TRANSPARENT };
+    let mine = s.in_call.as_ref().is_some_and(|(h, _)| h.channel == channel);
+    let (label, color, fill, tip) = if mine {
+        ("Leave call", Color32::WHITE, th().error, "Leave the call")
+    } else if ongoing {
+        ("Join call", th().button_text, th().online, "Join the call (no sound yet: listening and speaking come next)")
+    } else {
+        ("Start call", th().link, Color32::TRANSPARENT, "Start a call here (no sound yet: listening and speaking come next)")
+    };
     let b = egui::Button::new(RichText::new(format!("     {label}")).color(color).size(14.0)).fill(fill).stroke(egui::Stroke::NONE);
-    let r = ui.add(b).on_hover_text(if ongoing { "Opens the call in your browser" } else { "Starts a call in your browser" });
+    let r = ui.add(b).on_hover_text(tip);
     paint_phone(ui.painter(), r.rect.left_center() + Vec2::new(14.0, 0.0), color);
     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+        actions.push(if mine { Action::LeaveCall } else { Action::JoinCall(channel.to_string()) });
     }
     for u in people.iter().take(3).rev() {
         avatar(ui, s, u, 22.0, actions).on_hover_text(s.user_name(u));
@@ -2207,8 +2220,53 @@ fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<
     }
 }
 
+/// The call this app is in, at the bottom of the sidebar: where, how it's going, who is in it,
+/// and Leave.
+fn call_bar(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
+    let Some((h, status)) = s.in_call.as_ref() else { return };
+    let text = th().sidebar_header_text;
+    let place = s.channels.iter().find(|c| c.id == h.channel).map(|c| s.channel_title(c)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        let (dot, label) = match status {
+            crate::call::Status::Connected => (th().online, "In call"),
+            _ => (WARN, "Connecting…"),
+        };
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.0, dot);
+        ui.label(RichText::new(label).color(text).strong().family(crate::markdown::bold()));
+        ui.label(RichText::new(&place).color(faded(text, 0.7))).on_hover_text(&place);
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let people: Vec<&String> = s.calls.get(&h.channel).map(|v| v.iter().filter(|u| !u.is_empty()).collect()).unwrap_or_default();
+        for u in people.iter().take(6) {
+            avatar(ui, s, u, 24.0, actions).on_hover_text(s.user_name(u));
+        }
+        if people.len() > 6 {
+            ui.label(RichText::new(format!("+{}", people.len() - 6)).color(text));
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("No sound yet: listening and speaking come next.").small().color(faded(text, 0.6)));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let b = egui::Button::new(RichText::new("     Leave").color(Color32::WHITE)).fill(th().error);
+        let r = ui.add(b);
+        paint_phone(ui.painter(), r.rect.left_center() + Vec2::new(14.0, 0.0), Color32::WHITE);
+        if r.clicked() {
+            actions.push(Action::LeaveCall);
+        }
+        if let Some(link) = s.call_link(&h.channel) {
+            if ui.link(RichText::new("Continue in browser").color(faded(text, 0.8))).on_hover_text("Leave here and rejoin with sound in your browser").clicked() {
+                actions.push(Action::LeaveCall);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+            }
+        }
+    });
+}
+
 /// A call message: when it started and, once over, how long it lasted; "Join" while it's on.
-fn call_card(ui: &mut egui::Ui, s: &Session, p: &Post) {
+fn call_card(ui: &mut egui::Ui, s: &Session, p: &Post, actions: &mut Vec<Action>) {
     let (start, end) = (p.props["start_at"].as_i64().unwrap_or(p.create_at), p.props["end_at"].as_i64().unwrap_or(0));
     let on = end == 0 && s.calls.contains_key(&p.channel_id);
     egui::Frame::new().stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(6).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -2228,11 +2286,15 @@ fn call_card(ui: &mut egui::Ui, s: &Session, p: &Post) {
                     ui.label(RichText::new(format!("Started at {}  {lasted}", fmt_time(start, h24).0)).small().weak());
                 }
             });
-            if on {
+            let mine = s.in_call.as_ref().is_some_and(|(h, _)| h.channel == p.channel_id);
+            if on && !mine {
+                ui.add_space(16.0);
+                let b = egui::Button::new(RichText::new("Join call").color(th().button_text)).fill(th().online);
+                if ui.add(b).on_hover_text("Join the call (no sound yet)").clicked() {
+                    actions.push(Action::JoinCall(p.channel_id.clone()));
+                }
                 if let Some(link) = s.call_link(&p.channel_id) {
-                    ui.add_space(16.0);
-                    let b = egui::Button::new(RichText::new("Join call").color(th().button_text)).fill(th().online);
-                    if ui.add(b).on_hover_text("Opens the call in your browser").clicked() {
+                    if ui.link("Open in browser").on_hover_text("Join with sound, in your browser").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(link));
                     }
                 }

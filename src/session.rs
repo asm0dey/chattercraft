@@ -33,6 +33,8 @@ pub enum Ev {
     Info(String),
     /// Calls: who is in a call per channel; `all` replaces everything known (the plugin is on).
     Calls { all: bool, list: Vec<(String, Vec<String>)> },
+    /// How the call this app is in is going (call id, status).
+    Call(u64, crate::call::Status),
 }
 
 pub struct Msg {
@@ -97,6 +99,8 @@ pub struct Session {
     pub calls_on: bool,
     /// Channels with a call going on → who is in it.
     pub calls: HashMap<String, Vec<String>>,
+    /// The call this app is in, and how it's going.
+    pub in_call: Option<(crate::call::Handle, crate::call::Status)>,
     /// (channel, last read time) when the channel was opened with unread messages: the
     /// "New Messages" line goes above the first later post, and stays while the channel is open.
     pub new_messages: Option<(String, i64)>,
@@ -181,6 +185,7 @@ impl Session {
             thread_draft: String::new(),
             calls_on: false,
             calls: HashMap::new(),
+            in_call: None,
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -1153,6 +1158,19 @@ impl Session {
                     self.thread = None;
                 }
             }
+            Ev::Call(id, status) => {
+                let ours = self.in_call.as_ref().is_some_and(|(h, _)| h.id == id);
+                if ours {
+                    if let crate::call::Status::Ended(why) = &status {
+                        if !why.is_empty() {
+                            self.error = Some(why.clone());
+                        }
+                        self.in_call = None;
+                    } else if let Some((_, s)) = self.in_call.as_mut() {
+                        *s = status;
+                    }
+                }
+            }
             Ev::Calls { all, list } => {
                 if all {
                     self.calls_on = true;
@@ -1347,7 +1365,7 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 const CALLS: &str = "com.mattermost.calls";
 
 /// Who is in a call, from the Calls plugin's channel state (`sessions` since 1.0, `users` before).
-fn call_users(call: &Value) -> Vec<String> {
+pub fn call_users(call: &Value) -> Vec<String> {
     let mut v: Vec<String> = match call["sessions"].as_array() {
         Some(a) => a.iter().filter_map(|s| s["user_id"].as_str().map(String::from)).collect(),
         None => call["users"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(String::from)).collect()).unwrap_or_default(),
@@ -1361,6 +1379,18 @@ fn call_users(call: &Value) -> Vec<String> {
 }
 
 impl Session {
+    /// Join (or start) the call in a channel, inside the app; leaves any other call first.
+    pub fn join_call(&mut self, channel: &str) {
+        let (url, token) = (self.api.websocket_url(), self.token().unwrap_or_default());
+        self.in_call = None;
+        let h = crate::call::join(url, token, channel.to_string(), self.bus.clone(), self.sid);
+        self.in_call = Some((h, crate::call::Status::Joining));
+    }
+
+    pub fn leave_call(&mut self) {
+        self.in_call = None;
+    }
+
     /// The web app's address for joining (or starting) a call in a channel, which the Calls
     /// plugin acts on (`?join_call=true`); older plugins just open the channel there.
     pub fn call_link(&self, channel: &str) -> Option<String> {
@@ -1669,6 +1699,24 @@ mod tests {
         s.apply(Ev::Calls { all: false, list: vec![("general".into(), vec![])] }, true);
         assert!(s.calls.is_empty(), "the call ended");
         assert_eq!(s.call_link("general").as_deref(), Some("http://127.0.0.1:9/bsw/channels/general?join_call=true"));
+    }
+
+    /// A call's news only counts for that call: an earlier call ending doesn't end a newer one.
+    #[test]
+    fn call_status_follows_the_current_call() {
+        use crate::call::Status;
+        let mut s = session();
+        s.join_call("general");
+        let first = s.in_call.as_ref().unwrap().0.id;
+        s.join_call("general");
+        let second = s.in_call.as_ref().unwrap().0.id;
+        s.apply(Ev::Call(first, Status::Ended(String::new())), true);
+        assert!(s.in_call.is_some(), "the old call ending leaves the new one alone");
+        s.apply(Ev::Call(second, Status::Connected), true);
+        assert_eq!(s.in_call.as_ref().unwrap().1, Status::Connected);
+        s.apply(Ev::Call(second, Status::Ended("dropped".into())), true);
+        assert!(s.in_call.is_none());
+        assert_eq!(s.error.as_deref(), Some("dropped"));
     }
 
     /// A message that came while the window was in the background is read once the window
