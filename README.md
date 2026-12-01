@@ -37,7 +37,7 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 - Start a direct message from someone's profile card.
 - Calls (with the Calls plugin): "Start call" or "Join call" in the channel header, who is in a
   call, and call messages with a Join button. The call itself opens in your browser; audio
-  inside this app isn't built yet.
+  inside this app isn't built yet (the plan: [CALLS.md](CALLS.md)).
 
 **Desktop**
 - Notifications for direct messages and mentions, with the same six sounds as Mattermost
