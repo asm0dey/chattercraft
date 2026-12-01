@@ -4,6 +4,49 @@
 
 A native desktop client for Mattermost servers (Rust + egui), no Electron or web view.
 
+## What works (0.1.0)
+
+**Servers and signing in**
+- Several servers, each with its own sign-in; add, edit and remove them. Servers set up
+  in the official Mattermost desktop app are brought over on first start.
+- Email or username and password, and single sign-on (GitLab, Google, Entra ID, OpenID, SAML)
+  through your browser.
+- Reopens the team and channel you had open last.
+
+**Reading**
+- Teams, then channels in Favorites, Channels and Direct Messages, with unread and mention counts.
+- Messages in Markdown: bold, italics, lists, quotes, tables, links, and code blocks with syntax
+  highlighting. Clickable @mentions open a profile card; @all, @channel and @here are highlighted.
+- Colour emoji, including custom emoji from your server and skin tones.
+- Pictures and files in messages, a full-size picture viewer, and link previews.
+- Threads in a side panel (collapsed reply threads): click a message to open its thread.
+- Live updates: new, edited and deleted messages, reactions, "… is typing", and messages read
+  on your other devices. It reconnects by itself after sleep or a network change and catches up.
+- A "New Messages" line above the first unread message.
+
+**Writing and acting on messages**
+- Send messages and thread replies; Enter sends, Shift+Enter adds a line (or Ctrl+Enter to send,
+  following your server setting). Formatting buttons, and "… is typing" shown to others.
+- Reactions (one click for recent ones, or pick any emoji), reply, edit, delete, pin, save,
+  follow or unfollow a thread, mark as unread, copy text or link, and reminders.
+- Right-click links to open or copy them.
+
+**Channels**
+- Favorite, mute, mark as unread, copy link, add members, leave, and close direct messages.
+- Open a channel in a new tab; Back and Forward through the channels you visited.
+- Start a direct message from someone's profile card.
+
+**Desktop**
+- Notifications for direct messages and mentions, with the same six sounds as Mattermost
+  (Settings, Notifications), also while the window is minimized.
+- Unread mention count in the window title, on the Linux launcher icon and the macOS Dock.
+- Your Mattermost theme and display settings (clock, link previews, join/leave messages, and more).
+- The official app's menus and keyboard shortcuts: zoom, full screen, reload, switching servers
+  and tabs.
+
+**Not yet:** search, the Threads and Drafts views, sending files, forwarding messages, sidebar
+categories you made, online status dots, editing your profile, calls and plugins.
+
 ## Linux
     sh install-linux.sh
 Installs the program in `~/.local/bin` and a "Chattercraft" menu entry. Building it needs the
@@ -20,9 +63,10 @@ The program is `target\release\chattercraft.exe`. Signing in through single sign
 the browser's return link for your user the first time you use it.
 
 ## Downloads
-The repo's Releases page has "Latest build", updated each time a change lands on `main` and
-passes on all three systems, and a release for each version tag (`git tag v0.1.0 && git push
---tags`). Each has the Linux, macOS (Apple Silicon) and Windows builds.
+The repo's Releases page has each version (the first is 0.1.0) and "Latest build", updated each
+time a change lands on `main` and passes on all three systems. Each has the Linux, macOS (Apple
+Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.2.0 && git push
+--tags`).
 
 All need Rust from https://rustup.rs (macOS also the Xcode command line tools:
 `xcode-select --install`). Settings live in `~/.config/chattercraft` (Linux) or

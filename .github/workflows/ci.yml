@@ -118,4 +118,10 @@ jobs:
           - Windows: unzip and run chattercraft.exe."
       - name: Release (v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Chattercraft $GITHUB_REF_NAME" --generate-notes
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Chattercraft $GITHUB_REF_NAME" --generate-notes \
+            --notes "What this version can do: see the README.
+
+          - Linux: unpack, then \`sh install-linux.sh\` (menu entry, icon, sign-in link).
+          - macOS (Apple Silicon): unzip and drag Chattercraft.app to Applications. It isn't notarized, so the first time right-click it and choose Open.
+          - Windows: unzip and run chattercraft.exe."
