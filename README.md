@@ -29,7 +29,8 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
   following your server setting). Formatting buttons, and "… is typing" shown to others.
 - Reactions (one click for recent ones, or pick any emoji), reply, edit, delete, pin, save,
   follow or unfollow a thread, mark as unread, copy text or link, and reminders.
-- Right-click links to open or copy them.
+- Right-click links to open or copy them. Links to a message on your server open that message
+  here (its channel or thread, highlighted) instead of in the browser.
 
 **Channels**
 - Favorite, mute, mark as unread, copy link, add members, leave, and close direct messages.

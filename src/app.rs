@@ -176,6 +176,28 @@ impl App {
         self.toasts.push((text.into(), Instant::now(), error));
     }
 
+    /// Links to a message on one of the signed-in servers open that message here, as in the
+    /// original app, instead of in the browser.
+    fn open_permalinks(&mut self, ctx: &egui::Context) {
+        let mut found = vec![];
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| {
+                let egui::OutputCommand::OpenUrl(u) = c else { return true };
+                let hit = self.sessions.iter().enumerate().filter(|(_, s)| s.phase == Phase::Ready).find_map(|(i, s)| crate::session::permalink_id(&s.url, &u.url).map(|id| (i, id, u.url.clone())));
+                let keep = hit.is_none();
+                found.extend(hit);
+                keep
+            })
+        });
+        for (i, id, link) in found {
+            if i != self.active() {
+                self.cfg.last_active_server = i;
+                self.cfg.save();
+            }
+            self.sessions[i].open_permalink(&id, &link);
+        }
+    }
+
     fn active(&self) -> usize {
         self.cfg.last_active_server.min(self.sessions.len().saturating_sub(1))
     }
@@ -1115,6 +1137,7 @@ impl eframe::App for App {
         }
         self.dialogs(&ctx);
         self.toasts_ui(&ctx);
+        self.open_permalinks(&ctx);
     }
 }
 
@@ -1467,9 +1490,11 @@ fn separator(ui: &mut egui::Ui, label: String, text: Color32, line: egui::Stroke
     r
 }
 
-/// The messages, oldest first; returns where the "New Messages" line was drawn, if it was.
+/// The messages, oldest first; returns where to open the list: a message a link pointed to, else
+/// the "New Messages" line, if drawn.
 fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, actions: &mut Vec<Action>) -> Option<egui::Rect> {
     let mut marker = None;
+    let mut target = None;
     let mut prev: Option<&Post> = None;
     let mut last_day = String::new();
     let h24 = s.clock_24h();
@@ -1600,9 +1625,18 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
             });
         });
         ui.data_mut(|d| d.insert_temp(click_id, row.response.rect));
+        let jumped = s.jump.as_ref().is_some_and(|(id, until)| id == &p.id && std::time::Instant::now() < *until);
+        if jumped {
+            let rect = row.response.rect;
+            ui.painter().set(highlight, egui::Shape::rect_filled(rect.expand2(Vec2::new(8.0, 3.0)), 0, faded(th().mention_highlight_bg, 0.35)));
+            if center {
+                target = Some(rect);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if !system {
             let rect = row.response.rect;
-            if s.hovered.as_deref() == Some(&key) {
+            if s.hovered.as_deref() == Some(&key) && !jumped {
                 ui.painter().set(highlight, egui::Shape::rect_filled(rect.expand2(Vec2::new(8.0, 3.0)), 0, ui.visuals().faint_bg_color));
             }
             if ui.rect_contains_pointer(rect) && !egui::Popup::is_any_open(ui.ctx()) {
@@ -1615,7 +1649,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
         ui.add_space(if same { 1.0 } else { 6.0 });
         prev = Some(p);
     }
-    marker
+    target.or(marker)
 }
 
 /// Reaction chips under a message: one per emoji with its count; click to add or remove yours.

@@ -35,6 +35,8 @@ pub enum Ev {
     Calls { all: bool, list: Vec<(String, Vec<String>)> },
     /// How the call this app is in is going (call id, status).
     Call(u64, crate::call::Status),
+    /// A message a link pointed to (None: can't see it), and the link, for the browser then.
+    Permalink(Option<Post>, String),
 }
 
 pub struct Msg {
@@ -101,6 +103,8 @@ pub struct Session {
     pub calls: HashMap<String, Vec<String>>,
     /// The call this app is in, and how it's going.
     pub in_call: Option<(crate::call::Handle, crate::call::Status)>,
+    /// A message a link pointed to: scrolled to and highlighted until then.
+    pub jump: Option<(String, Instant)>,
     /// (channel, last read time) when the channel was opened with unread messages: the
     /// "New Messages" line goes above the first later post, and stays while the channel is open.
     pub new_messages: Option<(String, i64)>,
@@ -186,6 +190,7 @@ impl Session {
             calls_on: false,
             calls: HashMap::new(),
             in_call: None,
+            jump: None,
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -1110,6 +1115,12 @@ impl Session {
                 self.want_users(ps.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>());
                 if self.channel.as_deref() == Some(&cid) {
                     self.pin_bottom_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                    // a linked message older than the newest page: show it in its thread pane
+                    if let Some((id, _)) = self.jump.clone().filter(|(id, _)| !ps.iter().any(|p| &p.id == id)) {
+                        if self.thread.is_none() {
+                            self.open_thread(&id);
+                        }
+                    }
                 }
                 self.posts.insert(cid, ps);
             }
@@ -1170,6 +1181,22 @@ impl Session {
                         *s = status;
                     }
                 }
+            }
+            Ev::Permalink(post, link) => {
+                let channel = post.as_ref().and_then(|p| self.channels.iter().find(|c| c.id == p.channel_id).cloned());
+                let (Some(p), Some(c)) = (post, channel) else {
+                    // not a channel this account is in (or no longer there): the web app can say why
+                    self.bus.ctx.open_url(egui::OpenUrl::new_tab(link));
+                    return None;
+                };
+                if !c.team_id.is_empty() {
+                    self.team = Some(c.team_id.clone());
+                }
+                self.open_channel(&c.id);
+                if !p.root_id.is_empty() {
+                    self.open_thread(&p.root_id);
+                }
+                self.jump = Some((p.id, Instant::now() + Duration::from_secs(5)));
             }
             Ev::Calls { all, list } => {
                 if all {
@@ -1378,7 +1405,22 @@ pub fn call_users(call: &Value) -> Vec<String> {
     v
 }
 
+/// The message id in a link to a message on this server (`<server>/<team>/pl/<id>`).
+pub fn permalink_id(server: &str, link: &str) -> Option<String> {
+    let rest = link.strip_prefix(server.trim_end_matches('/'))?;
+    let mut parts = rest.trim_start_matches('/').split(['?', '#']).next()?.split('/');
+    let (_team, pl, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let ok = pl == "pl" && id.len() == 26 && id.chars().all(|c| c.is_ascii_alphanumeric()) && parts.next().is_none_or(str::is_empty);
+    ok.then(|| id.to_string())
+}
+
 impl Session {
+    /// Go to the message a link points to, inside the app.
+    pub fn open_permalink(&mut self, id: &str, link: &str) {
+        let (id, link) = (id.to_string(), link.to_string());
+        self.spawn(move |api| Ev::Permalink(api.get::<Post>(&format!("posts/{id}")).ok(), link));
+    }
+
     /// Join (or start) the call in a channel, inside the app; leaves any other call first.
     pub fn join_call(&mut self, channel: &str) {
         let (url, token) = (self.api.websocket_url(), self.token().unwrap_or_default());
@@ -1717,6 +1759,27 @@ mod tests {
         s.apply(Ev::Call(second, Status::Ended("dropped".into())), true);
         assert!(s.in_call.is_none());
         assert_eq!(s.error.as_deref(), Some("dropped"));
+    }
+
+    /// Links to a message on this server open it here: its channel, its thread for a reply.
+    #[test]
+    fn message_links_open_in_the_app() {
+        let id = "ga6faddy1j8rbgmzau1jogku3a";
+        let server = "https://chat.example.com";
+        assert_eq!(permalink_id(server, &format!("{server}/bsw/pl/{id}")).as_deref(), Some(id));
+        assert_eq!(permalink_id("https://chat.example.com/", &format!("{server}/bsw/pl/{id}?x=1")).as_deref(), Some(id));
+        assert_eq!(permalink_id(server, &format!("https://other.example.com/bsw/pl/{id}")), None, "another server");
+        assert_eq!(permalink_id(server, &format!("{server}/bsw/channels/town-square")), None);
+        assert_eq!(permalink_id(server, &format!("{server}/bsw/pl/short")), None);
+        let mut s = session();
+        let reply: Post = serde_json::from_value(post("p2", "random", "bob", "p1", "hi")).unwrap();
+        s.apply(Ev::Permalink(Some(reply), String::new()), true);
+        assert_eq!(s.channel.as_deref(), Some("random"));
+        assert_eq!(s.thread.as_deref(), Some("p1"), "a reply opens its thread");
+        assert_eq!(s.jump.as_ref().map(|j| j.0.as_str()), Some("p2"));
+        let elsewhere: Post = serde_json::from_value(post("p3", "not-mine", "bob", "", "hi")).unwrap();
+        s.apply(Ev::Permalink(Some(elsewhere), "https://x/t/pl/p3".into()), true);
+        assert_eq!(s.channel.as_deref(), Some("random"), "a channel we're not in stays for the browser");
     }
 
     /// A message that came while the window was in the background is read once the window
