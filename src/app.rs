@@ -840,14 +840,17 @@ impl App {
                     ui.label(RichText::new(format!("Beginning of {title}")).strong().family(crate::markdown::bold()).size(18.0));
                     ui.label(RichText::new("No messages yet. Say hello!").weak());
                 }
-                post_list(ui, s, &posts, true, &mut actions);
-                // a freshly opened channel stays on its newest message while pictures load,
-                // until the person scrolls or clicks
+                let marker = post_list(ui, s, &posts, true, &mut actions);
+                // a freshly opened channel stays on its "New Messages" line (or else its newest
+                // message) while pictures load, until the person scrolls or clicks
                 if s.pin_bottom_until.is_some_and(|t| std::time::Instant::now() < t) {
                     if ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_pressed()) {
                         actions.push(Action::Unpin);
                     } else {
-                        ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                        match marker {
+                            Some(r) => ui.scroll_to_rect_animation(r.expand2(Vec2::new(0.0, 12.0)), Some(egui::Align::TOP), egui::style::ScrollAnimation::none()),
+                            None => ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none()),
+                        }
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
                 }
@@ -1453,7 +1456,7 @@ fn fmt_time(ms: i64, h24: bool) -> (String, String) {
 }
 
 /// A line across the message list with a label in the middle: a day, or "New Messages".
-fn separator(ui: &mut egui::Ui, label: String, text: Color32, line: egui::Stroke) {
+fn separator(ui: &mut egui::Ui, label: String, text: Color32, line: egui::Stroke) -> egui::Rect {
     ui.add_space(10.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
     ui.painter().hline(r.x_range(), r.center().y, line);
@@ -1461,9 +1464,12 @@ fn separator(ui: &mut egui::Ui, label: String, text: Color32, line: egui::Stroke
     let bg = egui::Rect::from_center_size(r.center(), g.size() + Vec2::new(20.0, 4.0));
     ui.painter().rect_filled(bg, 10, ui.visuals().panel_fill);
     ui.painter().galley(bg.center() - g.size() / 2.0, g, Color32::PLACEHOLDER);
+    r
 }
 
-fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, actions: &mut Vec<Action>) {
+/// The messages, oldest first; returns where the "New Messages" line was drawn, if it was.
+fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, actions: &mut Vec<Action>) -> Option<egui::Rect> {
+    let mut marker = None;
     let mut prev: Option<&Post> = None;
     let mut last_day = String::new();
     let h24 = s.clock_24h();
@@ -1484,7 +1490,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
             prev = None;
         }
         if center && new_since.take_if(|t| p.create_at > *t && p.user_id != s.me.id).is_some() {
-            separator(ui, "New Messages".into(), th().separator, egui::Stroke::new(1.0, th().separator));
+            marker = Some(separator(ui, "New Messages".into(), th().separator, egui::Stroke::new(1.0, th().separator)));
             prev = None;
         }
         let system = p.kind.starts_with("system_");
@@ -1609,6 +1615,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
         ui.add_space(if same { 1.0 } else { 6.0 });
         prev = Some(p);
     }
+    marker
 }
 
 /// Reaction chips under a message: one per emoji with its count; click to add or remove yours.
