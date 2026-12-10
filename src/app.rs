@@ -777,10 +777,11 @@ impl App {
                 let ctrl = ctrl_send(s, &s.thread_draft);
                 let typing = s.typing_text(&cid, &root);
                 let mut typed = false;
+                let mut mention = Mention { matches: s.mention_matches("thread_box"), query: None };
                 egui::Panel::bottom("thread_composer").show(ui, |ui| {
                     ui.add_space(6.0);
                     let before = s.thread_draft.len();
-                    if composer(ui, "thread_box", &mut s.thread_draft, "Reply to this thread...", ctrl) {
+                    if composer(ui, "thread_box", &mut s.thread_draft, "Reply to this thread...", ctrl, &mut mention) {
                         actions.push(Action::Send(cid.clone(), std::mem::take(&mut s.thread_draft), root.clone()));
                     } else if s.thread_draft.len() != before {
                         typed = true;
@@ -793,6 +794,7 @@ impl App {
                 if typed {
                     s.typed(&cid, &root);
                 }
+                s.set_mention("thread_box", mention.query);
             });
         }
 
@@ -841,13 +843,15 @@ impl App {
         });
         egui::Panel::bottom("composer").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
             let ctrl = ctrl_send(s, s.drafts.get(&cid).map(String::as_str).unwrap_or(""));
+            let mut mention = Mention { matches: s.mention_matches("main_box"), query: None };
             let draft = s.drafts.entry(cid.clone()).or_default();
             let before = draft.len();
-            if composer(ui, "main_box", draft, &format!("Write to {title}"), ctrl) {
+            if composer(ui, "main_box", draft, &format!("Write to {title}"), ctrl, &mut mention) {
                 actions.push(Action::Send(cid.clone(), std::mem::take(draft), String::new()));
             } else if draft.len() != before {
                 s.typed(&cid, "");
             }
+            s.set_mention("main_box", mention.query);
             typing_line(ui, s.typing_text(&cid, ""));
         });
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
@@ -1372,9 +1376,50 @@ fn typing_line(ui: &mut egui::Ui, text: Option<String>) {
     ui.label(RichText::new(text.unwrap_or_else(|| " ".into())).size(12.0).italics().weak());
 }
 
-fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_send: bool) -> bool {
+/// The "@name" being typed at the cursor: where its "@" is (in chars) and what follows it.
+fn mention_at(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let before: Vec<char> = text.chars().take(cursor).collect();
+    let at = before.iter().rposition(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))?;
+    let starts_word = at == 0 || before[at - 1].is_whitespace() || matches!(before[at - 1], '(' | '[' | '"');
+    (before[at] == '@' && starts_word).then(|| (at, before[at + 1..].iter().collect::<String>().to_lowercase()))
+}
+
+/// @-autocomplete for a message box: who to offer (username, full name), and what is typed now.
+#[derive(Default)]
+struct Mention {
+    matches: Vec<(String, String)>,
+    query: Option<String>,
+}
+
+fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_send: bool, mention: &mut Mention) -> bool {
     let id = Id::unique(id);
     let focused = ui.memory(|m| m.has_focus(id));
+    // the list under an "@name": arrows choose, Enter or Tab puts the name in, Escape closes it
+    let cursor = egui::TextEdit::load_state(ui.ctx(), id).and_then(|st| st.cursor.char_range()).map(|r| r.primary.index.0);
+    let typing = cursor.and_then(|c| mention_at(text, c)).filter(|_| focused);
+    let pick_id = id.with("mention_pick");
+    let closed_id = id.with("mention_closed");
+    let closed = ui.data(|d| d.get_temp::<Option<(usize, String)>>(closed_id)).flatten();
+    let open = typing.is_some() && !mention.matches.is_empty() && closed != typing;
+    let mut pick: usize = ui.data(|d| d.get_temp(pick_id)).unwrap_or(0).min(mention.matches.len().saturating_sub(1));
+    let mut chosen = None;
+    if open {
+        ui.input_mut(|i| {
+            let n = mention.matches.len();
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                pick = (pick + 1) % n;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                pick = (pick + n - 1) % n;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Tab) {
+                chosen = Some(pick);
+            }
+        });
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            ui.data_mut(|d| d.insert_temp(closed_id, typing.clone()));
+        }
+    }
     let mods = if ctrl_send { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
     // exactly Enter (or Ctrl+Enter): egui's consume_key would also take Shift+Enter, which makes a new line
     let send_key = focused
@@ -1392,7 +1437,40 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let box_rect = ui.max_rect();
             ui.add(egui::TextEdit::multiline(text).id(id).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE).lock_focus(true));
+            if open {
+                // above the box, as in the web app
+                egui::Area::new(id.with("mention_list"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(box_rect.left_top() - Vec2::new(12.0, 8.0))
+                    .pivot(egui::Align2::LEFT_BOTTOM)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_width(box_rect.width().min(480.0));
+                            for (i, (name, full)) in mention.matches.iter().enumerate() {
+                                let r = ui.horizontal(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    let sel = i == pick;
+                                    ui.label(RichText::new(format!("@{name}")).strong().family(crate::markdown::bold()).color(if sel { th().link } else { th().center_text }));
+                                    if !full.is_empty() {
+                                        ui.label(RichText::new(full).weak());
+                                    }
+                                });
+                                let row = ui.interact(r.response.rect, id.with(("mention", i)), egui::Sense::click());
+                                if i == pick {
+                                    ui.painter().rect_filled(r.response.rect.expand(2.0), 3, faded(th().link, 0.12));
+                                }
+                                if row.hovered() {
+                                    pick = i;
+                                }
+                                if row.clicked() {
+                                    chosen = Some(i);
+                                }
+                            }
+                        });
+                    });
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let tools: [(RichText, &str, &str, &str); 9] = [
@@ -1429,6 +1507,20 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
                 });
             });
         });
+    if let (Some(i), Some((at, _)), Some(c)) = (chosen, typing.as_ref(), cursor) {
+        use egui::text::{CCursor, CCursorRange};
+        let byte = |t: &str, c: usize| t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
+        let name = format!("@{} ", mention.matches[i].0);
+        let (a, b) = (byte(text, *at), byte(text, c));
+        text.replace_range(a..b, &name);
+        let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at + name.chars().count()))));
+        st.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+        pick = 0;
+    }
+    ui.data_mut(|d| d.insert_temp(pick_id, pick));
+    mention.query = typing.filter(|_| chosen.is_none()).map(|(_, q)| q);
     (send || send_key) && !text.trim().is_empty()
 }
 
@@ -2907,15 +2999,24 @@ mod composer_tests {
 
     /// Runs one frame of the message box with these key presses; returns (sent, text after).
     fn press(text: &str, keys: &[(Key, egui::Modifiers)], ctrl_send: bool) -> (bool, String) {
+        let (sent, text, _) = press_with(text, keys, ctrl_send, &[]);
+        (sent, text)
+    }
+
+    /// The same, offering these people for an "@name"; also returns the "@name" typed after.
+    fn press_with(text: &str, keys: &[(Key, egui::Modifiers)], ctrl_send: bool, people: &[&str]) -> (bool, String, Option<String>) {
         let ctx = egui::Context::default();
         let mut text = text.to_string();
         let mut sent = false;
         let id = Id::unique("main_box");
-        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, text: &mut String, sent: &mut bool| {
+        let mut query = None;
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, text: &mut String, sent: &mut bool| {
             let input = egui::RawInput { events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    *sent |= composer(ui, "main_box", text, "Write", ctrl_send);
+                    let mut m = Mention { matches: people.iter().map(|p| (p.to_string(), String::new())).collect(), query: None };
+                    *sent |= composer(ui, "main_box", text, "Write", ctrl_send, &mut m);
+                    query = m.query;
                 });
             });
             // no renderer here: drop the font texture updates
@@ -2929,7 +3030,27 @@ mod composer_tests {
             .map(|(k, m)| egui::Event::Key { key: *k, physical_key: None, pressed: true, repeat: false, modifiers: *m })
             .collect();
         frame(&ctx, events, &mut text, &mut sent);
-        (sent, text)
+        (sent, text, query)
+    }
+
+    #[test]
+    fn spots_the_name_being_typed() {
+        assert_eq!(mention_at("hi @Bo", 6), Some((3, "bo".into())));
+        assert_eq!(mention_at("@", 1), Some((0, String::new())));
+        assert_eq!(mention_at("hi @bob there", 13), None, "past the name");
+        assert_eq!(mention_at("mail a@b.c", 10), None, "not an e-mail address");
+        assert_eq!(mention_at("hi", 2), None);
+    }
+
+    /// Enter with the list open puts the name in instead of sending.
+    #[test]
+    fn enter_picks_a_name() {
+        // the cursor sits at the end once the box is focused
+        let (sent, text, _) = press_with("hi @bo", &[(Key::ArrowDown, egui::Modifiers::NONE), (Key::Enter, egui::Modifiers::NONE)], false, &["bob", "boris"]);
+        assert!(!sent);
+        assert_eq!(text, "hi @boris ");
+        let (_, _, query) = press_with("hi @bo", &[], false, &[]);
+        assert_eq!(query.as_deref(), Some("bo"), "asks who matches");
     }
 
     #[test]

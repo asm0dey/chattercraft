@@ -11,6 +11,9 @@ pub struct User {
     pub id: String,
     #[serde(default)]
     pub username: String,
+    /// Set once the account is deactivated.
+    #[serde(default)]
+    pub delete_at: i64,
     #[serde(default)]
     pub first_name: String,
     #[serde(default)]

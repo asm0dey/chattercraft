@@ -26,7 +26,8 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 
 **Writing and acting on messages**
 - Send messages and thread replies; Enter sends, Shift+Enter adds a line (or Ctrl+Enter to send,
-  following your server setting). Formatting buttons, and "… is typing" shown to others.
+  following your server setting). Formatting buttons, "… is typing" shown to others, and
+  @-mention suggestions as you type a name (arrows to choose, Enter or Tab to pick).
 - Reactions (one click for recent ones, or pick any emoji), reply, edit, delete, pin, save,
   follow or unfollow a thread, mark as unread, copy text or link, and reminders.
 - Right-click links to open or copy them. Links to a message on your server open that message

@@ -105,6 +105,9 @@ pub struct Session {
     pub in_call: Option<(crate::call::Handle, crate::call::Status)>,
     /// A message a link pointed to: scrolled to and highlighted until then.
     pub jump: Option<(String, Instant)>,
+    /// The "@name" being typed (message box, text after "@"), and the last one asked of the server.
+    mention: Option<(&'static str, String)>,
+    mention_asked: String,
     /// (channel, last read time) when the channel was opened with unread messages: the
     /// "New Messages" line goes above the first later post, and stays while the channel is open.
     pub new_messages: Option<(String, i64)>,
@@ -191,6 +194,8 @@ impl Session {
             calls: HashMap::new(),
             in_call: None,
             jump: None,
+            mention: None,
+            mention_asked: String::new(),
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -1421,6 +1426,56 @@ impl Session {
         self.spawn(move |api| Ev::Permalink(api.get::<Post>(&format!("posts/{id}")).ok(), link));
     }
 
+    /// What a message box's "@name" is now; asks the server for matching people once per name.
+    pub fn set_mention(&mut self, boxed: &'static str, query: Option<String>) {
+        match query {
+            Some(q) => {
+                if q != self.mention_asked {
+                    self.mention_asked = q.clone();
+                    let cid = self.channel.clone().unwrap_or_default();
+                    let team = self.current_channel().map(|c| c.team_id.clone()).filter(|t| !t.is_empty()).or(self.team.clone()).unwrap_or_default();
+                    let path = format!("users/autocomplete?in_team={team}&in_channel={cid}&name={q}&limit=25");
+                    self.spawn(move |api| {
+                        let v = api.get::<Value>(&path).unwrap_or_default();
+                        let list = ["users", "out_of_channel"].iter().flat_map(|k| v[*k].as_array().cloned().unwrap_or_default());
+                        Ev::Users(list.filter_map(|u| serde_json::from_value(u).ok()).collect())
+                    });
+                }
+                self.mention = Some((boxed, q));
+            }
+            None => {
+                if self.mention.as_ref().is_some_and(|(b, _)| *b == boxed) {
+                    self.mention = None;
+                }
+            }
+        }
+    }
+
+    /// Who to offer for the "@name" in a message box: @all, @channel, @here, then people whose
+    /// username or name starts with it (usernames that start with it first).
+    pub fn mention_matches(&self, boxed: &str) -> Vec<(String, String)> {
+        let Some((_, q)) = self.mention.as_ref().filter(|(b, _)| *b == boxed) else { return vec![] };
+        let mut v: Vec<(u8, String, String)> = vec![];
+        for (name, about) in [("all", "Notifies everyone in this channel"), ("channel", "Notifies everyone in this channel"), ("here", "Notifies everyone online in this channel")] {
+            if name.starts_with(q.as_str()) && self.current_channel().is_some_and(|c| c.kind != "D") {
+                v.push((0, name.into(), about.into()));
+            }
+        }
+        for u in self.users.values().filter(|u| u.delete_at == 0 && !u.username.is_empty()) {
+            let full = format!("{} {}", u.first_name, u.last_name).trim().to_string();
+            let rank = if u.username.starts_with(q.as_str()) {
+                1
+            } else if full.to_lowercase().split_whitespace().any(|w| w.starts_with(q.as_str())) {
+                2
+            } else {
+                continue;
+            };
+            v.push((rank, u.username.clone(), full));
+        }
+        v.sort();
+        v.into_iter().take(8).map(|(_, n, f)| (n, f)).collect()
+    }
+
     /// Join (or start) the call in a channel, inside the app; leaves any other call first.
     pub fn join_call(&mut self, channel: &str) {
         let (url, token) = (self.api.websocket_url(), self.token().unwrap_or_default());
@@ -1780,6 +1835,23 @@ mod tests {
         let elsewhere: Post = serde_json::from_value(post("p3", "not-mine", "bob", "", "hi")).unwrap();
         s.apply(Ev::Permalink(Some(elsewhere), "https://x/t/pl/p3".into()), true);
         assert_eq!(s.channel.as_deref(), Some("random"), "a channel we're not in stays for the browser");
+    }
+
+    /// "@na" offers the specials and the people whose username or name starts with it.
+    #[test]
+    fn mention_suggestions() {
+        let mut s = session();
+        for (id, first) in [("nadia", "Ann"), ("bob", "Nathan"), ("carol", "")] {
+            s.users.insert(id.into(), User { id: id.into(), username: id.into(), first_name: first.into(), ..Default::default() });
+        }
+        s.set_mention("main_box", Some("na".into()));
+        let names: Vec<String> = s.mention_matches("main_box").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["nadia", "bob"], "username first, then by name");
+        assert!(s.mention_matches("thread_box").is_empty(), "only the box being typed in");
+        s.set_mention("main_box", Some("a".into()));
+        assert_eq!(s.mention_matches("main_box")[0].0, "all");
+        s.set_mention("main_box", None);
+        assert!(s.mention_matches("main_box").is_empty());
     }
 
     /// A message that came while the window was in the background is read once the window
