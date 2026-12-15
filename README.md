@@ -78,6 +78,13 @@ single sign-on (the browser) needs the app opened from that bundle.
 The program is `target\release\chattercraft.exe`. Signing in through single sign-on registers
 the browser's return link for your user the first time you use it.
 
+## Updates
+Chattercraft checks GitHub for a new release once a day; when there is one, **Update to …**
+appears at the top. It downloads the release, checks it against its published SHA-256, makes sure
+it starts on your computer, replaces the program and offers to restart. Turn the check off in
+Settings, Desktop App. A copy that can't replace itself (built from source, or in a folder you
+can't write to) opens the release page instead. Only numbered versions count, not "Latest build".
+
 ## Downloads
 The repo's Releases page has each version and "Latest build", updated each
 time a change lands on `main` and passes on all three systems. Each has the Linux, macOS (Apple

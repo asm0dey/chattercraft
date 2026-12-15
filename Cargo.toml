@@ -22,6 +22,7 @@ str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 flate2 = "1"
 rmp = "0.8"
 opus = "0.4"
+aws-lc-rs = "1"
 
 [build-dependencies]
 winresource = "0.1"

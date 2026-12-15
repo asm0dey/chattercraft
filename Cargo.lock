@@ -789,6 +789,7 @@ dependencies = [
 name = "chattercraft"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "chrono",
  "chrono-tz",
  "dirs",

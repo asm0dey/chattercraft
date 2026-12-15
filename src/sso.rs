@@ -106,7 +106,7 @@ fn unbind() {
 fn register_handler() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::update::exe();
         let apps = dirs::data_dir().ok_or("no data folder")?.join("applications");
         std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
         let entry = format!(
@@ -126,7 +126,7 @@ fn register_handler() -> Result<(), String> {
     // Windows: a per-user URL protocol, HKCU\Software\Classes\mmauth, opening this program
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::update::exe();
         let key = r"HKCU\Software\Classes\mmauth";
         let command = format!("\"{}\" \"%1\"", exe.display());
         for args in [
@@ -144,7 +144,7 @@ fn register_handler() -> Result<(), String> {
     // the link then arrives as an Apple event (macos.rs), so only the bundle can receive it.
     #[cfg(target_os = "macos")]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::update::exe();
         if !exe.to_string_lossy().contains(".app/Contents/MacOS/") {
             return Err("To sign in through your browser on macOS, open Chattercraft.app (made by build-macos.sh), or use a personal access token.".into());
         }

@@ -64,8 +64,25 @@ enum Action {
     Save(String, bool),
 }
 
+/// Where the app's own update is.
+enum Update {
+    None,
+    Checking,
+    UpToDate,
+    Available(crate::update::Release),
+    Installing(crate::update::Release),
+    Ready(String),
+    Failed(String),
+}
+
 pub struct App {
     cfg: Config,
+    update: Update,
+    update_ch: (std::sync::mpsc::Sender<Update>, Receiver<Update>),
+    /// When this app last looked for an update by itself.
+    update_checked: Option<Instant>,
+    /// The person asked, so tell them even when there's nothing new.
+    update_asked: bool,
     /// key presses a menu item asked for (Undo, Redo, Select All), given to the text box next frame
     pending_keys: Vec<egui::Event>,
     tokens: Sessions,
@@ -99,6 +116,10 @@ impl App {
         let tokens = Sessions::load();
         let mut app = App {
             cfg,
+            update: Update::None,
+            update_ch: channel(),
+            update_checked: None,
+            update_asked: false,
             tokens,
             sessions: vec![],
             next_sid: 1,
@@ -246,6 +267,102 @@ impl App {
                 std::thread::spawn(move || {
                     let _ = notify_rust::Notification::new().appname(APP_NAME).summary(&summary).body(&body).show();
                 });
+            }
+        }
+    }
+
+    /// Looks for a newer release in the background.
+    fn check_update(&mut self) {
+        if matches!(self.update, Update::Checking | Update::Installing(_) | Update::Ready(_)) {
+            return;
+        }
+        self.update = Update::Checking;
+        let (tx, ctx) = (self.update_ch.0.clone(), self.bus.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(match crate::update::latest() {
+                Ok(Some(r)) => Update::Available(r),
+                Ok(None) => Update::UpToDate,
+                Err(e) => Update::Failed(e),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Downloads and puts in place the release found, when this copy can replace itself;
+    /// otherwise says why and opens the release page.
+    fn install_update(&mut self) {
+        let Update::Available(rel) = &self.update else { return };
+        let rel = rel.clone();
+        if let Some(why) = crate::update::blocker() {
+            self.bus.ctx.open_url(egui::OpenUrl::new_tab(rel.page));
+            return self.toast(format!("Can't update here: {why}."), true);
+        }
+        self.update = Update::Installing(rel.clone());
+        let (tx, ctx) = (self.update_ch.0.clone(), self.bus.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(match crate::update::install(&rel) {
+                Ok(()) => Update::Ready(rel.version),
+                Err(e) => Update::Failed(e),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts the new program and closes this one.
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
+        match crate::update::restart() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.toast(format!("Couldn't restart: {e}"), true),
+        }
+    }
+
+    /// Update answers, and the daily check.
+    fn pump_update(&mut self, ctx: &egui::Context) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        while let Ok(u) = self.update_ch.1.try_recv() {
+            let asked = std::mem::take(&mut self.update_asked);
+            let was = std::mem::replace(&mut self.update, Update::None);
+            let (next, say) = match (u, was) {
+                (Update::Available(r), _) => {
+                    let say = format!("Chattercraft {} is available: click Update at the top", r.version);
+                    (Update::Available(r), Some((say, false)))
+                }
+                (Update::Ready(v), _) => {
+                    let say = format!("Chattercraft {v} is installed: restart to use it");
+                    (Update::Ready(v), Some((say, false)))
+                }
+                (Update::UpToDate, _) => (Update::UpToDate, asked.then(|| ("Chattercraft is up to date".into(), false))),
+                // the old program is still whole: offer the same update again
+                (Update::Failed(e), Update::Installing(rel)) => (Update::Available(rel), Some((format!("Update failed. {e}"), true))),
+                (Update::Failed(e), _) => (Update::Failed(e.clone()), asked.then_some((e, true))),
+                (u, _) => (u, None),
+            };
+            self.update = next;
+            if let Some((text, bad)) = say {
+                self.toast(text, bad);
+            }
+        }
+        if self.cfg.auto_check_for_updates && self.shot_path.is_none() && self.update_checked.is_none_or(|t| t.elapsed() > EVERY) {
+            self.update_checked = Some(Instant::now());
+            self.check_update();
+            ctx.request_repaint_after(EVERY + std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// "Update to 0.3.0", then "Restart to update", in the top bar while there is one.
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        let (text, tip) = match &self.update {
+            Update::Available(r) => (format!("Update to {}", r.version), "Download and install the new release"),
+            Update::Installing(r) => (format!("Installing {}…", r.version), "Downloading the new release"),
+            Update::Ready(_) => ("Restart to update".to_string(), "Restart Chattercraft now. Text you haven't sent yet is lost."),
+            _ => return,
+        };
+        let b = egui::Button::new(RichText::new(text).size(13.0).color(th().button_text)).fill(th().button_bg);
+        if ui.add(b).on_hover_text(tip).clicked() {
+            match self.update {
+                Update::Available(_) => self.install_update(),
+                Update::Ready(_) => self.restart_for_update(&ui.ctx().clone()),
+                _ => {}
             }
         }
     }
@@ -559,8 +676,9 @@ impl App {
                         ui.painter().circle_filled(r.center(), 4.0, col);
                     }
                 }
+                ui.add_space(6.0);
+                self.update_button(ui);
                 if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
-                    ui.add_space(6.0);
                     let width = ui.available_width() - 12.0;
                     let tip = format!("Search messages ({} for this channel)", ui.ctx().format_shortcut(&shortcut(Cmd::Search).expect("has one")));
                     if search_box(ui, if width < 110.0 { 30.0 } else { width.min(260.0) }, "Search", fg).on_hover_text(tip).clicked() {
@@ -939,6 +1057,7 @@ impl App {
         let mut close = false;
         let mut changed = false;
         let mut theme = false;
+        let mut check_now = false;
         let active = self.active();
         let signed_in = self.sessions.get(active).is_some_and(|s| s.phase == Phase::Ready);
         let tabs: &[&str] = if signed_in { &["Desktop App", "Servers", "Notifications", "Display", "Sidebar", "Advanced"] } else { &["Desktop App", "Servers"] };
@@ -991,6 +1110,21 @@ impl App {
                             setting_row(ui, edit, "dl", "Download location", &loc, |ui| {
                                 changed |= ui.add(egui::TextEdit::singleline(&mut cfg.download_location).desired_width(f32::INFINITY)).lost_focus();
                             });
+                            let state = match &self.update {
+                                Update::None if cfg.auto_check_for_updates => "Checked daily".to_string(),
+                                Update::None => "Not checked".into(),
+                                Update::Checking => "Checking…".into(),
+                                Update::UpToDate => format!("Up to date ({})", env!("CARGO_PKG_VERSION")),
+                                Update::Available(r) => format!("{} is available", r.version),
+                                Update::Installing(r) => format!("Installing {}…", r.version),
+                                Update::Ready(v) => format!("{v} is installed: restart to use it"),
+                                Update::Failed(e) => e.clone(),
+                            };
+                            setting_row(ui, edit, "update", "Updates", &state, |ui| {
+                                changed |= ui.checkbox(&mut cfg.auto_check_for_updates, "Check GitHub for new releases daily").changed();
+                                check_now = ui.button("Check Now").clicked();
+                                ui.label(RichText::new(&state).weak());
+                            });
                         }
                         "Servers" => {
                             section(ui, "Servers");
@@ -1039,6 +1173,9 @@ impl App {
         if changed {
             self.cfg.save();
             self.toast("Changes saved", false);
+        }
+        if check_now {
+            self.check_update();
         }
         if theme {
             crate::theme::set(if self.cfg.dark_mode { crate::theme::onyx() } else { crate::theme::DENIM });
@@ -1142,6 +1279,7 @@ impl eframe::App for App {
         }
         self.was_focused = focused;
         self.update_title(ctx);
+        self.pump_update(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3002,6 +3140,7 @@ enum Cmd {
     PreviousTab,
     UserGuide,
     ReportProblem,
+    CheckUpdates,
 }
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -3115,6 +3254,7 @@ impl App {
                 do_("User guide", Cmd::UserGuide),
                 do_("Keyboard shortcuts", Cmd::Shortcuts),
                 do_("Report a problem", Cmd::ReportProblem),
+                do_("Check for Updates", Cmd::CheckUpdates),
             ]),
         ]
     }
@@ -3283,6 +3423,10 @@ impl App {
                 }
             }
             Cmd::UserGuide => ctx.open_url(egui::OpenUrl::new_tab("https://docs.mattermost.com/guides/collaborate.html")),
+            Cmd::CheckUpdates => {
+                self.update_asked = true;
+                self.check_update();
+            }
             Cmd::ReportProblem => {
                 let link = self.sessions.get(active).map(|s| s.report_link.clone()).filter(|l| !l.is_empty());
                 ctx.open_url(egui::OpenUrl::new_tab(link.unwrap_or_else(|| "https://mattermost.com/pl/report-a-bug".into())));

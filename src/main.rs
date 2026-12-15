@@ -15,9 +15,16 @@ mod session;
 mod sound;
 mod sso;
 mod theme;
+mod update;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // an update asks a new program this before putting it in place
+    if args.iter().any(|a| a == "--version") {
+        println!("Chattercraft {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let _ = update::exe(); // its path, before an update can replace the file
     // started by the browser with the single sign-on callback: hand it to the running app
     if let Some(link) = args.iter().find(|a| a.starts_with(sso::CALLBACK)) {
         if let Err(e) = sso::forward(link) {
@@ -26,6 +33,11 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == update::AFTER) {
+        // the old one leaves its call and lets go of the sign-in link first
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    update::clean_up();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).cloned();
     let cfg = config::Config::load();
 

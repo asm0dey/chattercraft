@@ -27,6 +27,8 @@ pub struct Config {
     pub download_location: String,
     pub start_in_fullscreen: bool,
     pub view_limit: u32,
+    /// Look for a new release of this app once a day.
+    pub auto_check_for_updates: bool,
     /// Keys this rebuild doesn't act on yet; kept so the file round-trips.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -68,6 +70,7 @@ impl Default for Config {
             download_location: default_downloads(),
             start_in_fullscreen: false,
             view_limit: 15,
+            auto_check_for_updates: true,
             extra: extra.as_object().cloned().unwrap_or_default(),
         }
     }
