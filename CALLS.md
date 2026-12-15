@@ -1,9 +1,10 @@
-# Calls inside Chattercraft: the plan
+# Calls inside Chattercraft
 
-Today "Start call" and "Join call" open the call in the browser. This is how to make the app
-take part in a call itself, voice first. Everything below was read from the Calls plugin at
-the version the Bellsoft server runs (mattermost-plugin-calls v0.29.7: `server/websocket.go`,
-`server/client_message.go`, `webapp/src/client.ts`, `webapp/src/websocket.ts`).
+Calls run inside the app: joining, hearing everyone, speaking, and who is talking. This is how
+it works and what is left. Everything below was read from the Calls plugin at the version the
+first server it was made for runs (mattermost-plugin-calls v0.29.7: `server/websocket.go`,
+`server/client_message.go`, `webapp/src/client.ts`, `webapp/src/websocket.ts`) and its media
+server (rtcd v0.16.2: `service/rtc`). It is tested against v1.12 (`mattermost-preview`).
 
 ## How a call works
 
@@ -38,7 +39,7 @@ the version the Bellsoft server runs (mattermost-plugin-calls v0.29.7: `server/w
 | WebRTC (ICE, DTLS, SRTP, SDP) | `str0m` | Pure Rust, no async runtime: it fits the app's plain threads. Made for talking to media servers like this one. (`webrtc`, the other choice, needs tokio.) |
 | Opus encode and decode | `opus` | Bindings to libopus, the reference codec; builds it from source. |
 | Microphone and speakers | `cpal` | Already in the app through `rodio` (notification sounds). |
-| Sample-rate conversion | `rubato` | Devices often run at 44.1 kHz; Opus wants 48 kHz. |
+| Sample-rate conversion | our own, `audio::Resampler` | Devices often run at 44.1 kHz; Opus wants 48 kHz. |
 | Signalling frames | `rmp-serde`, `flate2` | MessagePack and zlib, as the web app sends them. |
 | Echo cancellation (later) | `webrtc-audio-processing` | Without it, use headphones: the others hear themselves through speakers. |
 
@@ -50,10 +51,14 @@ the version the Bellsoft server runs (mattermost-plugin-calls v0.29.7: `server/w
    already does ICE, DTLS and SCTP with str0m. `call::tests::joins_a_call_on_the_local_server`
    checks it against `mattermost/mattermost-preview` (Calls 1.12; unlicensed, so calls only
    in direct messages).
-2. **Hear the call.** WebRTC with str0m, answer the server's offers, decode every incoming
-   Opus track, mix and play. Test: join from the browser, talk, hear it in the app.
-3. **Speak.** Microphone → resample → Opus 20 ms frames → upstream track. Mute stops sending.
-   Test: talk in the app, hear it in the browser.
+2. **Hear the call (done).** The server offers one Opus track per person who has spoken;
+   `src/call.rs` answers, decodes each, and `src/audio.rs` mixes them after collecting 60 ms,
+   so uneven packets don't crackle.
+3. **Speak (done).** Our voice track is in the very first offer, silent until unmuted, so only
+   the server ever renegotiates and the two sides can't offer at the same moment. Unmuting
+   opens the microphone and muting closes it. Each 20 ms packet carries its loudness, from which
+   the server tells everyone who is talking.
+   `call::tests::two_people_hear_each_other_on_the_local_server` checks 2 and 3.
 4. **Make it solid.** Reconnect after a network change, choose microphone and speaker in
    Settings, push-to-talk, echo cancellation, raise hand and reactions.
 5. **Later, if wanted:** watching someone's screen share (decode VP8/H.264), sharing yours

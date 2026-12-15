@@ -40,6 +40,7 @@ enum Action {
     CloseSearch,
     JoinCall(String),
     LeaveCall,
+    ToggleMic,
     Team(String),
     Channel(String),
     Thread(String),
@@ -218,7 +219,7 @@ impl App {
             let note = match &ev {
                 crate::session::Ev::Info(t) if !t.is_empty() => Some((t.clone(), false)),
                 crate::session::Ev::Error(e) if self.sessions[i].phase == Phase::Ready => Some((e.clone(), true)),
-                crate::session::Ev::CommandFailed(.., why) | crate::session::Ev::Call(_, crate::call::Status::Ended(why)) if !why.is_empty() => Some((why.clone(), true)),
+                crate::session::Ev::CallMic(_, Err(why)) | crate::session::Ev::CommandFailed(.., why) | crate::session::Ev::Call(_, crate::call::Status::Ended(why)) if !why.is_empty() => Some((why.clone(), true)),
                 _ => None,
             };
             let expired = matches!(ev, crate::session::Ev::Expired);
@@ -1122,6 +1123,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        for (call, _) in self.sessions.iter_mut().filter_map(|s| s.in_call.take()) {
+            call.leave_now();
+        }
+    }
+
     // runs before each frame and also while the window is minimized or hidden,
     // so messages, unread counts, the badge and notifications keep coming
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1211,6 +1218,7 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
         match a {
             Action::JoinCall(c) => s.join_call(&c),
             Action::LeaveCall => s.leave_call(),
+            Action::ToggleMic => s.toggle_mic(),
             Action::Team(t) => s.select_team(&t),
             Action::Channel(c) => s.open_channel(&c),
             Action::Thread(r) => s.open_thread(&r),
@@ -2608,7 +2616,7 @@ fn paint_phone(p: &egui::Painter, c: egui::Pos2, color: Color32) {
 }
 
 /// "Start call", "Join call" with who is in it, or "Leave call", at the right of the channel
-/// header. The call runs inside the app (no sound yet, see CALLS.md).
+/// header. The call runs inside the app.
 fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<Action>) {
     let people: Vec<&String> = s.calls.get(channel).map(|v| v.iter().filter(|u| !u.is_empty()).collect()).unwrap_or_default();
     let ongoing = s.calls.contains_key(channel);
@@ -2616,9 +2624,9 @@ fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<
     let (label, color, fill, tip) = if mine {
         ("Leave call", Color32::WHITE, th().error, "Leave the call")
     } else if ongoing {
-        ("Join call", th().button_text, th().online, "Join the call (no sound yet: listening and speaking come next)")
+        ("Join call", th().button_text, th().online, "Join the call, muted")
     } else {
-        ("Start call", th().link, Color32::TRANSPARENT, "Start a call here (no sound yet: listening and speaking come next)")
+        ("Start call", th().link, Color32::TRANSPARENT, "Start a call here, muted")
     };
     let b = egui::Button::new(RichText::new(format!("     {label}")).color(color).size(14.0)).fill(fill).stroke(egui::Stroke::NONE);
     let r = ui.add(b).on_hover_text(tip);
@@ -2634,8 +2642,20 @@ fn call_button(ui: &mut egui::Ui, s: &Session, channel: &str, actions: &mut Vec<
     }
 }
 
-/// The call this app is in, at the bottom of the sidebar: where, how it's going, who is in it,
-/// and Leave.
+/// A microphone, crossed out when it's off.
+fn paint_mic(p: &egui::Painter, c: egui::Pos2, color: Color32, on: bool) {
+    let line = Stroke::new(1.5, color);
+    p.rect_filled(egui::Rect::from_center_size(c + Vec2::new(0.0, -2.5), Vec2::new(5.0, 9.0)), 2.5, color);
+    let cup = (0..=10).map(|i| c + Vec2::angled(std::f32::consts::PI * i as f32 / 10.0) * 5.0 + Vec2::new(0.0, -1.0)).collect();
+    p.add(egui::Shape::line(cup, line));
+    p.line_segment([c + Vec2::new(0.0, 4.0), c + Vec2::new(0.0, 7.0)], line);
+    if !on {
+        p.line_segment([c + Vec2::new(-6.5, -7.0), c + Vec2::new(6.5, 6.5)], line);
+    }
+}
+
+/// The call this app is in, at the bottom of the sidebar: where, how it's going, who is in it
+/// (a green ring around whoever is talking), the microphone and Leave.
 fn call_bar(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
     let Some((h, status)) = s.in_call.as_ref() else { return };
     let text = th().sidebar_header_text;
@@ -2654,14 +2674,29 @@ fn call_bar(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
     ui.horizontal_wrapped(|ui| {
         let people: Vec<&String> = s.calls.get(&h.channel).map(|v| v.iter().filter(|u| !u.is_empty()).collect()).unwrap_or_default();
         for u in people.iter().take(6) {
-            avatar(ui, s, u, 24.0, actions).on_hover_text(s.user_name(u));
+            let talking = s.talking.contains(*u);
+            let name = s.user_name(u);
+            let r = avatar(ui, s, u, 24.0, actions).on_hover_text(if talking { format!("{name} is talking") } else { name });
+            if talking {
+                ui.painter().circle_stroke(r.rect.center(), 13.5, Stroke::new(2.0, th().online));
+            }
         }
         if people.len() > 6 {
             ui.label(RichText::new(format!("+{}", people.len() - 6)).color(text));
         }
     });
     ui.add_space(4.0);
-    ui.label(RichText::new("No sound yet: listening and speaking come next.").small().color(faded(text, 0.6)));
+    if matches!(status, crate::call::Status::Connected) {
+        let (label, color, fill) = if s.mic_on { ("     Mute", th().button_text, th().online) } else { ("     Unmute", text, faded(text, 0.12)) };
+        let b = egui::Button::new(RichText::new(label).color(color)).fill(fill).min_size(Vec2::new(ui.available_width(), 28.0));
+        let keys = ui.ctx().format_shortcut(&shortcut(Cmd::Mute).expect("has one"));
+        let tip = if s.mic_on { format!("Everyone hears you ({keys})") } else { format!("Nobody hears you ({keys}). Use headphones, or the others hear themselves.") };
+        let r = ui.add(b).on_hover_text(tip);
+        paint_mic(ui.painter(), r.rect.left_center() + Vec2::new(16.0, 0.0), color, s.mic_on);
+        if r.clicked() {
+            actions.push(Action::ToggleMic);
+        }
+    }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let b = egui::Button::new(RichText::new("     Leave").color(Color32::WHITE)).fill(th().error);
@@ -2671,7 +2706,7 @@ fn call_bar(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
             actions.push(Action::LeaveCall);
         }
         if let Some(link) = s.call_link(&h.channel) {
-            if ui.link(RichText::new("Continue in browser").color(faded(text, 0.8))).on_hover_text("Leave here and rejoin with sound in your browser").clicked() {
+            if ui.link(RichText::new("Continue in browser").color(faded(text, 0.8))).on_hover_text("Leave here and rejoin in your browser").clicked() {
                 actions.push(Action::LeaveCall);
                 ui.ctx().open_url(egui::OpenUrl::new_tab(link));
             }
@@ -2704,11 +2739,11 @@ fn call_card(ui: &mut egui::Ui, s: &Session, p: &Post, actions: &mut Vec<Action>
             if on && !mine {
                 ui.add_space(16.0);
                 let b = egui::Button::new(RichText::new("Join call").color(th().button_text)).fill(th().online);
-                if ui.add(b).on_hover_text("Join the call (no sound yet)").clicked() {
+                if ui.add(b).on_hover_text("Join the call, muted").clicked() {
                     actions.push(Action::JoinCall(p.channel_id.clone()));
                 }
                 if let Some(link) = s.call_link(&p.channel_id) {
-                    if ui.link("Open in browser").on_hover_text("Join with sound, in your browser").clicked() {
+                    if ui.link("Open in browser").on_hover_text("Join in your browser instead").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(link));
                     }
                 }
@@ -2938,6 +2973,7 @@ enum Cmd {
     UnreadBelow,
     MessageBox,
     JoinCall,
+    Mute,
     Settings,
     SignInToAnotherServer,
     Exit,
@@ -2986,6 +3022,7 @@ fn shortcut(cmd: Cmd) -> Option<egui::KeyboardShortcut> {
         Cmd::UnreadBelow => K::new(M::ALT | M::SHIFT, Key::ArrowDown),
         Cmd::MessageBox => K::new(cs, Key::L),
         Cmd::JoinCall => K::new(M::COMMAND | M::ALT, Key::S),
+        Cmd::Mute => K::new(cs, Key::Space),
         Cmd::Settings => K::new(M::COMMAND, Key::Comma),
         Cmd::Exit => K::new(M::COMMAND, Key::Q),
         Cmd::Undo => K::new(M::COMMAND, Key::Z),
@@ -3131,7 +3168,7 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let mut cmds = vec![
             Cmd::FindChannels, Cmd::Search, Cmd::Mentions, Cmd::Shortcuts, Cmd::ChannelAbove, Cmd::ChannelBelow, Cmd::UnreadAbove,
-            Cmd::UnreadBelow, Cmd::MessageBox, Cmd::JoinCall, Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
+            Cmd::UnreadBelow, Cmd::MessageBox, Cmd::JoinCall, Cmd::Mute, Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
             Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
         ];
         cmds.extend((0..self.cfg.servers.len().min(9)).map(Cmd::Server));
@@ -3157,6 +3194,8 @@ impl App {
                 }
             }
             Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
+            // the call may be on another server than the one showing
+            Cmd::Mute => self.sessions.iter_mut().for_each(|s| s.toggle_mic()),
             Cmd::Search | Cmd::Mentions | Cmd::ChannelAbove | Cmd::ChannelBelow | Cmd::UnreadAbove | Cmd::UnreadBelow | Cmd::MessageBox | Cmd::JoinCall => {
                 let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) else { return };
                 match cmd {
@@ -3458,7 +3497,7 @@ mod composer_tests {
         let ctx = egui::Context::default();
         let all = [
             Cmd::FindChannels, Cmd::Search, Cmd::Mentions, Cmd::Shortcuts, Cmd::ChannelAbove, Cmd::ChannelBelow, Cmd::UnreadAbove, Cmd::UnreadBelow, Cmd::MessageBox,
-            Cmd::JoinCall, Cmd::Settings, Cmd::Exit, Cmd::Undo, Cmd::Redo, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::SelectAll, Cmd::Reload, Cmd::ClearCacheAndReload,
+            Cmd::JoinCall, Cmd::Mute, Cmd::Settings, Cmd::Exit, Cmd::Undo, Cmd::Redo, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::SelectAll, Cmd::Reload, Cmd::ClearCacheAndReload,
             Cmd::Fullscreen, Cmd::ActualSize, Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
         ];
         let mut keys: Vec<String> = all.iter().map(|c| ctx.format_shortcut(&shortcut(*c).unwrap())).collect();
@@ -3524,7 +3563,7 @@ fn shortcuts_dialog(ctx: &egui::Context) -> bool {
         ("Navigation", cmds(&[
             ("Previous channel", Cmd::ChannelAbove), ("Next channel", Cmd::ChannelBelow), ("Previous unread channel", Cmd::UnreadAbove), ("Next unread channel", Cmd::UnreadBelow),
             ("Find a channel or person", Cmd::FindChannels), ("Recent mentions", Cmd::Mentions), ("Go to the message box", Cmd::MessageBox),
-            ("Back in history", Cmd::Back), ("Forward in history", Cmd::Forward), ("Settings", Cmd::Settings), ("Join call in this channel", Cmd::JoinCall),
+            ("Back in history", Cmd::Back), ("Forward in history", Cmd::Forward), ("Settings", Cmd::Settings), ("Join call in this channel", Cmd::JoinCall), ("Mute or unmute in a call", Cmd::Mute),
         ])),
         ("Search", cmds(&[("Search in this channel", Cmd::Search)])),
     ];

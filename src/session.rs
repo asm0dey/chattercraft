@@ -35,6 +35,8 @@ pub enum Ev {
     Calls { all: bool, list: Vec<(String, Vec<String>)> },
     /// How the call this app is in is going (call id, status).
     Call(u64, crate::call::Status),
+    /// The call's microphone was opened (true) or closed, or couldn't be (call id).
+    CallMic(u64, Result<bool, String>),
     /// What a search found: (terms, messages newest first or what went wrong).
     SearchDone(String, Result<Vec<Post>, String>),
     /// Slash commands the server suggests for what was typed: (typed, [(command, hint, about)]).
@@ -111,6 +113,10 @@ pub struct Session {
     pub calls: HashMap<String, Vec<String>>,
     /// The call this app is in, and how it's going.
     pub in_call: Option<(crate::call::Handle, crate::call::Status)>,
+    /// Our microphone in that call is on.
+    pub mic_on: bool,
+    /// Who is talking in calls right now.
+    pub talking: HashSet<String>,
     /// A message a link pointed to: scrolled to and highlighted until then.
     pub jump: Option<(String, Instant)>,
     /// The "@name" being typed (message box, text after "@"), and the last one asked of the server.
@@ -211,6 +217,8 @@ impl Session {
             calls_on: false,
             calls: HashMap::new(),
             in_call: None,
+            mic_on: false,
+            talking: HashSet::new(),
             jump: None,
             mention: None,
             mention_asked: String::new(),
@@ -1215,6 +1223,7 @@ impl Session {
                 let ours = self.in_call.as_ref().is_some_and(|(h, _)| h.id == id);
                 if ours {
                     if let crate::call::Status::Ended(why) = &status {
+                        self.mic_on = false;
                         if !why.is_empty() {
                             self.error = Some(why.clone());
                         }
@@ -1268,6 +1277,11 @@ impl Session {
                 }
                 self.jump = Some((p.id, Instant::now() + Duration::from_secs(5)));
             }
+            Ev::CallMic(id, on) => {
+                if self.in_call.as_ref().is_some_and(|(h, _)| h.id == id) {
+                    self.mic_on = on.unwrap_or(false);
+                }
+            }
             Ev::Calls { all, list } => {
                 if all {
                     self.calls_on = true;
@@ -1313,6 +1327,13 @@ impl Session {
         let data = &v["data"];
         let post_of = |d: &Value| d["post"].as_str().and_then(|s| serde_json::from_str::<Post>(s).ok());
         match event {
+            "custom_com.mattermost.calls_user_voice_on" => {
+                self.talking.insert(data["userID"].as_str()?.to_string());
+            }
+            "custom_com.mattermost.calls_user_voice_off" | "custom_com.mattermost.calls_user_muted" => {
+                self.talking.remove(data["userID"].as_str()?);
+            }
+            "custom_com.mattermost.calls_user_unmuted" => {}
             // something changed about a call (started, ended, someone joined or left): ask again
             e if e.starts_with("custom_com.mattermost.calls_") => {
                 let cid = v["broadcast"]["channel_id"].as_str().or(data["channelID"].as_str()).filter(|c| !c.is_empty())?.to_string();
@@ -1815,13 +1836,22 @@ impl Session {
     /// Join (or start) the call in a channel, inside the app; leaves any other call first.
     pub fn join_call(&mut self, channel: &str) {
         let (url, token) = (self.api.websocket_url(), self.token().unwrap_or_default());
-        self.in_call = None;
+        self.leave_call();
         let h = crate::call::join(url, token, channel.to_string(), self.bus.clone(), self.sid);
         self.in_call = Some((h, crate::call::Status::Joining));
     }
 
     pub fn leave_call(&mut self) {
         self.in_call = None;
+        self.mic_on = false;
+        self.talking.clear();
+    }
+
+    /// Mute or unmute in the call this app is in.
+    pub fn toggle_mic(&mut self) {
+        if let Some((h, _)) = &self.in_call {
+            h.mute(self.mic_on);
+        }
     }
 
     /// The web app's address for joining (or starting) a call in a channel, which the Calls
@@ -1836,7 +1866,7 @@ const TYPING_LASTS: Duration = Duration::from_secs(5);
 const WS_PING_EVERY: Duration = Duration::from_secs(30);
 const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
 
-fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, sid: u64) {
+pub(crate) fn websocket_loop(url: String, token: String, alive: Arc<AtomicBool>, bus: Bus, sid: u64) {
     use tungstenite::client::IntoClientRequest;
     use tungstenite::{Message, stream::MaybeTlsStream};
     let seq = Mutex::new(1u64);
@@ -2150,6 +2180,27 @@ mod tests {
         s.apply(Ev::Call(second, Status::Ended("dropped".into())), true);
         assert!(s.in_call.is_none());
         assert_eq!(s.error.as_deref(), Some("dropped"));
+    }
+
+    /// Who is talking follows the server; the microphone follows the call engine, for this call only.
+    #[test]
+    fn talking_and_muting() {
+        let mut s = session();
+        let says = |event: &str, user: &str| Ev::Ws(json!({"event": format!("custom_com.mattermost.calls_{event}"), "data": {"userID": user, "session_id": "x"}, "broadcast": {"channel_id": "general"}}));
+        s.apply(says("user_voice_on", "bob"), true);
+        s.apply(says("user_voice_on", "carol"), true);
+        s.apply(says("user_muted", "carol"), true);
+        assert!(s.talking.contains("bob") && !s.talking.contains("carol"));
+        s.apply(says("user_voice_off", "bob"), true);
+        assert!(s.talking.is_empty());
+        s.join_call("general");
+        let id = s.in_call.as_ref().unwrap().0.id;
+        s.apply(Ev::CallMic(id + 1, Ok(true)), true);
+        assert!(!s.mic_on, "another call's");
+        s.apply(Ev::CallMic(id, Ok(true)), true);
+        assert!(s.mic_on);
+        s.apply(Ev::CallMic(id, Err("unplugged".into())), true);
+        assert!(!s.mic_on);
     }
 
     /// Links to a message on this server open it here: its channel, its thread for a reply.

@@ -44,10 +44,11 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 - Open a channel in a new tab; Back and Forward through the channels you visited.
 - Ctrl+K (Cmd+K on a Mac) or "Find channel" in the sidebar: jump to a channel or person by name.
 - Start a direct message from someone's profile card.
-- Calls (with the Calls plugin): "Start call", "Join call" or "Leave call" in the channel
-  header, who is in a call, and call messages with a Join button. Joining happens inside the
-  app, with a call bar at the bottom of the sidebar; there's no sound yet, so "Continue in
-  browser" takes the call to your browser to talk (the plan: [CALLS.md](CALLS.md)).
+- Calls (with the Calls plugin): start or join one from the channel header or its message, hear
+  everyone and speak. You join muted; the call bar at the bottom of the sidebar has the mute
+  button (Ctrl+Shift+Space) and shows who is talking. The microphone is only open while you're
+  unmuted. Use headphones: there's no echo cancellation yet. Shared screens aren't shown;
+  "Continue in browser" has those (details: [CALLS.md](CALLS.md)).
 
 **Desktop**
 - Notifications for direct messages and mentions, with the same six sounds as Mattermost
@@ -60,12 +61,12 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
   and tabs.
 
 **Not yet:** searching files, the Threads and Drafts views, sending files, forwarding messages, sidebar
-categories you made, online status dots, editing your profile, calls inside the app, and plugins.
+categories you made, online status dots, editing your profile, screen sharing in calls, and plugins.
 
 ## Linux
     sh install-linux.sh
 Installs the program in `~/.local/bin` and a "Chattercraft" menu entry. Building it needs the
-ALSA headers for notification sounds (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
+ALSA headers for sound (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
 
 ## macOS (11 or later)
     sh build-macos.sh
@@ -83,7 +84,7 @@ time a change lands on `main` and passes on all three systems. Each has the Linu
 Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.3.0 && git push
 --tags`).
 
-All need Rust from https://rustup.rs (macOS also the Xcode command line tools:
+All need Rust from https://rustup.rs and CMake (it builds Opus, the calls' voice codec) (macOS also the Xcode command line tools:
 `xcode-select --install`). Settings live in `~/.config/chattercraft` (Linux) or
 `~/Library/Application Support/chattercraft` (macOS); servers set up in the original desktop
 app are brought over on first start.

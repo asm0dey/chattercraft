@@ -3,6 +3,7 @@
 use eframe::egui;
 mod api;
 mod app;
+mod audio;
 mod badge;
 mod call;
 mod config;
