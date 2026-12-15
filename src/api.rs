@@ -11,6 +11,9 @@ pub struct User {
     pub id: String,
     #[serde(default)]
     pub username: String,
+    /// Set once the account is deactivated.
+    #[serde(default)]
+    pub delete_at: i64,
     #[serde(default)]
     pub first_name: String,
     #[serde(default)]
@@ -253,6 +256,18 @@ impl Api {
         r
     }
 
+    /// What the server suggests after a "/" typed in a channel: (completed command without its
+    /// "/", hint about what follows, description).
+    pub fn command_suggestions(&self, team: &str, channel: &str, root: &str, input: &str) -> R<Vec<(String, String, String)>> {
+        let input: String = url::form_urlencoded::byte_serialize(input.as_bytes()).collect();
+        let v: serde_json::Value = self.get(&format!("teams/{team}/commands/autocomplete_suggestions?user_input={input}&channel_id={channel}&root_id={root}"))?;
+        let text = |s: &serde_json::Value, k: &str| s[k].as_str().unwrap_or_default().trim().to_string();
+        Ok(v.as_array().map(|a| a.iter().map(|s| (text(s, "Complete"), text(s, "Hint"), text(s, "Description"))).collect()).unwrap_or_default())
+    }
+    /// Runs a slash command; the answer says where to go next, if anywhere (`goto_location`).
+    pub fn run_command(&self, team: &str, channel: &str, root: &str, command: &str) -> R<serde_json::Value> {
+        self.post("commands/execute", &json!({"team_id": team, "channel_id": channel, "root_id": root, "command": command}))
+    }
     /// GET from a server plugin's own API (`/plugins/<id>/...`).
     pub fn plugin_get(&self, path: &str) -> R<serde_json::Value> {
         let mut r = self.http.get(format!("{}/plugins/{}", self.base, path));
@@ -666,5 +681,30 @@ mod tests {
         api.set_reminder(&me.id, &root.id, chrono::Utc::now().timestamp() + 1800).expect("reminder");
         assert_eq!(api.direct_channel(&me.id, &bob.id).unwrap().kind, "D");
         assert!(api.posts(&ts.id).unwrap().iter().any(|p| p.id == root.id && p.reply_count >= 1));
+    }
+
+    /// Slash commands against the local server: suggestions, running one, and an unknown one.
+    #[test]
+    #[ignore]
+    fn slash_commands_on_the_local_server() {
+        let (api, me, bob) = super::local_test_users();
+        let dm = api.direct_channel(&me.id, &bob.id).unwrap();
+        // the team may be in the making by the test running alongside
+        let team = (0..40).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            api.teams().ok()?.into_iter().next()
+        });
+        let team = team.expect("a team").id;
+        let offered = api.command_suggestions(&team, &dm.id, "", "/aw").unwrap();
+        assert!(offered.iter().any(|(c, ..)| c == "away"), "{offered:?}");
+        let word = format!("ran-{}", chrono::Utc::now().timestamp_millis());
+        api.run_command(&team, &dm.id, "", &format!("/shrug {word}")).unwrap();
+        let posted = (0..20).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            api.posts(&dm.id).unwrap().iter().any(|p| p.message.contains(&word) && !p.message.starts_with('/'))
+        });
+        assert!(posted, "/shrug posts its message");
+        let ApiError::Other(why) = api.run_command(&team, &dm.id, "", "/no-such-command").unwrap_err() else { panic!() };
+        assert!(why.contains("not found"), "{why}");
     }
 }

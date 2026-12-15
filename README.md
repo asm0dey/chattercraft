@@ -26,7 +26,11 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 
 **Writing and acting on messages**
 - Send messages and thread replies; Enter sends, Shift+Enter adds a line (or Ctrl+Enter to send,
-  following your server setting). Formatting buttons, and "… is typing" shown to others.
+  following your server setting). Formatting buttons, "… is typing" shown to others, and
+  @-mention suggestions as you type a name (arrows to choose, Enter or Tab to pick).
+- Slash commands: type "/" to see the ones your server offers (`/away`, `/msg`, `/join`...) and
+  run them. Answers only you can see appear in the chat. A space before the "/" sends it as text.
+  Not here: `/search`, `/shortcuts`, `/marketplace`, and commands that open a form.
 - Reactions (one click for recent ones, or pick any emoji), reply, edit, delete, pin, save,
   follow or unfollow a thread, mark as unread, copy text or link, and reminders.
 - Right-click links to open or copy them. Links to a message on your server open that message
@@ -35,6 +39,7 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 **Channels**
 - Favorite, mute, mark as unread, copy link, add members, leave, and close direct messages.
 - Open a channel in a new tab; Back and Forward through the channels you visited.
+- Ctrl+K (Cmd+K on a Mac) or "Find channel" in the sidebar: jump to a channel or person by name.
 - Start a direct message from someone's profile card.
 - Calls (with the Calls plugin): "Start call", "Join call" or "Leave call" in the channel
   header, who is in a call, and call messages with a Join button. Joining happens inside the

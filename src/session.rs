@@ -35,6 +35,12 @@ pub enum Ev {
     Calls { all: bool, list: Vec<(String, Vec<String>)> },
     /// How the call this app is in is going (call id, status).
     Call(u64, crate::call::Status),
+    /// Slash commands the server suggests for what was typed: (typed, [(command, hint, about)]).
+    Commands(String, Vec<(String, String, String)>),
+    /// A slash command ran; where to go now, if it says.
+    CommandDone(String),
+    /// A slash command didn't run: its text goes back to the message box (channel, thread, text, why).
+    CommandFailed(String, String, String, String),
     /// A message a link pointed to (None: can't see it), and the link, for the browser then.
     Permalink(Option<Post>, String),
 }
@@ -105,6 +111,17 @@ pub struct Session {
     pub in_call: Option<(crate::call::Handle, crate::call::Status)>,
     /// A message a link pointed to: scrolled to and highlighted until then.
     pub jump: Option<(String, Instant)>,
+    /// The "@name" being typed (message box, text after "@"), and the last one asked of the server.
+    mention: Option<(&'static str, String)>,
+    mention_asked: String,
+    /// The server's latest slash command suggestions.
+    commands: Vec<(String, String, String)>,
+    /// Where a slash command sent us, when that channel isn't in the list yet.
+    goto: Option<String>,
+    /// Something a slash command asks of the app itself ("settings", "logout").
+    pub ask_app: Option<&'static str>,
+    /// The "Find Channels" dialog: what's typed and the chosen row.
+    pub finder: Option<(String, usize)>,
     /// (channel, last read time) when the channel was opened with unread messages: the
     /// "New Messages" line goes above the first later post, and stays while the channel is open.
     pub new_messages: Option<(String, i64)>,
@@ -191,6 +208,12 @@ impl Session {
             calls: HashMap::new(),
             in_call: None,
             jump: None,
+            mention: None,
+            mention_asked: String::new(),
+            commands: vec![],
+            goto: None,
+            ask_app: None,
+            finder: None,
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -790,6 +813,10 @@ impl Session {
     }
 
     pub fn send(&mut self, channel: &str, text: &str, root: &str) {
+        // as in the web app, a space before the "/" sends it as a message
+        if text.starts_with('/') && text.trim().len() > 1 {
+            return self.run_command(channel, text.trim(), root);
+        }
         let (c, t, r) = (channel.to_string(), text.trim().to_string(), root.to_string());
         if t.is_empty() {
             return;
@@ -1060,7 +1087,18 @@ impl Session {
                 self.teams = teams;
                 self.channels = channels;
                 self.members = members.into_iter().map(|m| (m.channel_id.clone(), m)).collect();
+                let dm_users: Vec<String> = self
+                    .channels
+                    .iter()
+                    .filter(|c| c.kind == "D")
+                    .flat_map(|c| c.name.split("__").map(String::from).collect::<Vec<_>>())
+                    .collect();
+                self.want_users(dm_users);
                 if refresh {
+                    if let Some(to) = self.goto.take() {
+                        self.go_to(&to);
+                        return None;
+                    }
                     // the open channel was read on screen while the connection was down
                     if let Some(c) = self.channel.clone().filter(|_| focused_here) {
                         self.mark_viewed(&c);
@@ -1070,13 +1108,6 @@ impl Session {
                 self.phase = Phase::Ready;
                 self.expired = false;
                 self.error = None;
-                let dm_users: Vec<String> = self
-                    .channels
-                    .iter()
-                    .filter(|c| c.kind == "D")
-                    .flat_map(|c| c.name.split("__").map(String::from).collect::<Vec<_>>())
-                    .collect();
-                self.want_users(dm_users);
                 // first load: the team and channel open when the app was last closed
                 if self.team.is_none() {
                     let last = crate::config::LastOpen::get(&self.url);
@@ -1180,6 +1211,24 @@ impl Session {
                     } else if let Some((_, s)) = self.in_call.as_mut() {
                         *s = status;
                     }
+                }
+            }
+            Ev::Commands(typed, list) => {
+                if typed == self.mention_asked {
+                    self.commands = list;
+                }
+            }
+            Ev::CommandDone(to) => {
+                if !to.is_empty() && !self.go_to(&to) {
+                    // a channel just joined: it's in the list after a refresh
+                    self.goto = Some(to);
+                    self.fetch_all(true);
+                }
+            }
+            Ev::CommandFailed(channel, root, text, _) => {
+                let draft = if root.is_empty() { self.drafts.entry(channel).or_default() } else { &mut self.thread_draft };
+                if draft.is_empty() {
+                    *draft = text;
                 }
             }
             Ev::Permalink(post, link) => {
@@ -1362,7 +1411,15 @@ impl Session {
                     }
                 }
             }
-            "added_to_team" | "leave_team" | "user_added" | "user_removed" | "channel_created" | "direct_added" | "group_added" | "channel_deleted" => {
+            // an answer only this person sees (slash commands reply this way)
+            "ephemeral_message" => {
+                let p = post_of(data)?;
+                self.want_users([p.user_id.clone()]);
+                self.add_post(p, false);
+            }
+            "open_dialog" => self.bus.send(self.sid, Ev::Error("This command opens a form, which this app can't show yet. Run it in the browser.".into())),
+            "user_added" | "channel_created" | "direct_added" | "group_added" => self.fetch_all(true),
+            "added_to_team" | "leave_team" | "user_removed" | "channel_deleted" => {
                 self.load();
             }
             _ => {}
@@ -1390,6 +1447,23 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 }
 
 const CALLS: &str = "com.mattermost.calls";
+
+/// Slash commands the web app does itself and this app has no counterpart for.
+const NOT_HERE: [&str; 8] = ["search", "shortcuts", "marketplace", "collapse", "expand", "call stats", "call logs", "call experimental"];
+
+/// One row of "Find Channels": a channel, or a person (with or without a conversation yet).
+pub struct Found {
+    pub channel: Option<String>,
+    pub person: Option<String>,
+    pub title: String,
+    pub about: String,
+    pub unread: bool,
+    pub private: bool,
+}
+
+fn full_name(u: &User) -> String {
+    format!("{} {}", u.first_name, u.last_name).trim().to_string()
+}
 
 /// Who is in a call, from the Calls plugin's channel state (`sessions` since 1.0, `users` before).
 pub fn call_users(call: &Value) -> Vec<String> {
@@ -1419,6 +1493,195 @@ impl Session {
     pub fn open_permalink(&mut self, id: &str, link: &str) {
         let (id, link) = (id.to_string(), link.to_string());
         self.spawn(move |api| Ev::Permalink(api.get::<Post>(&format!("posts/{id}")).ok(), link));
+    }
+
+    /// What a message box is completing now ("@na" or "/aw"); asks the server once for each.
+    pub fn set_mention(&mut self, boxed: &'static str, query: Option<String>) {
+        match query {
+            Some(q) => {
+                if q != self.mention_asked {
+                    self.mention_asked = q.clone();
+                    match q.strip_prefix('@') {
+                        Some(name) => self.ask_people(name),
+                        None => {
+                            let (team, cid) = (self.command_team(), self.channel.clone().unwrap_or_default());
+                            let root = self.thread.clone().filter(|_| boxed == "thread_box").unwrap_or_default();
+                            let typed = q.clone();
+                            self.spawn(move |api| Ev::Commands(typed.clone(), api.command_suggestions(&team, &cid, &root, &typed).unwrap_or_default()));
+                        }
+                    }
+                }
+                self.mention = Some((boxed, q));
+            }
+            None => {
+                if self.mention.as_ref().is_some_and(|(b, _)| *b == boxed) {
+                    self.mention = None;
+                }
+            }
+        }
+    }
+
+    /// Ask the server for people whose username or name starts with this; they land in `users`.
+    pub fn ask_people(&mut self, name: &str) {
+        let cid = self.channel.clone().unwrap_or_default();
+        let name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let path = format!("users/autocomplete?in_team={}&in_channel={cid}&name={name}&limit=25", self.command_team());
+        self.spawn(move |api| {
+            let v = api.get::<Value>(&path).unwrap_or_default();
+            let list = ["users", "out_of_channel"].iter().flat_map(|k| v[*k].as_array().cloned().unwrap_or_default());
+            Ev::Users(list.filter_map(|u| serde_json::from_value(u).ok()).collect())
+        });
+    }
+
+    /// The open channel's team; in direct messages, the team being looked at.
+    fn command_team(&self) -> String {
+        self.current_channel().map(|c| c.team_id.clone()).filter(|t| !t.is_empty()).or(self.team.clone()).unwrap_or_default()
+    }
+
+    /// What to offer a message box, as (text to put in, about it). For "@na": @all, @channel,
+    /// @here, then people whose username or name starts with it (usernames first). For "/aw":
+    /// the server's slash commands, without those this app can't do.
+    pub fn mention_matches(&self, boxed: &str) -> Vec<(String, String)> {
+        let Some((_, q)) = self.mention.as_ref().filter(|(b, _)| *b == boxed) else { return vec![] };
+        let Some(q) = q.strip_prefix('@') else {
+            let q = q.to_lowercase();
+            return self
+                .commands
+                .iter()
+                .filter(|(c, ..)| !NOT_HERE.contains(&c.as_str()) && format!("/{}", c.to_lowercase()).starts_with(&q))
+                .map(|(c, hint, about)| (format!("/{c}"), [hint.as_str(), about.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("  ")))
+                .collect();
+        };
+        let mut v: Vec<(u8, String, String)> = vec![];
+        for (name, about) in [("all", "Notifies everyone in this channel"), ("channel", "Notifies everyone in this channel"), ("here", "Notifies everyone online in this channel")] {
+            if name.starts_with(q) && self.current_channel().is_some_and(|c| c.kind != "D") {
+                v.push((0, name.into(), about.into()));
+            }
+        }
+        for u in self.users.values().filter(|u| u.delete_at == 0 && !u.username.is_empty()) {
+            let full = full_name(u);
+            let rank = if u.username.starts_with(q) {
+                1
+            } else if full.to_lowercase().split_whitespace().any(|w| w.starts_with(q)) {
+                2
+            } else {
+                continue;
+            };
+            v.push((rank, u.username.clone(), full));
+        }
+        v.sort();
+        v.into_iter().take(8).map(|(_, n, f)| (format!("@{n}"), f)).collect()
+    }
+
+    /// Run a slash command: here when it's about this app, as the web app does, else on the server.
+    fn run_command(&mut self, channel: &str, text: &str, root: &str) {
+        let mut words = text.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let (cmd, sub) = (name.to_lowercase(), words.next().unwrap_or_default());
+        let fail = |s: &Session, why: &str| s.bus.send(s.sid, Ev::CommandFailed(channel.into(), root.into(), text.into(), why.into()));
+        let kind = self.channels.iter().find(|c| c.id == channel).map(|c| c.kind.clone()).unwrap_or_default();
+        match (cmd.as_str(), sub) {
+            ("/settings", _) => self.ask_app = Some("settings"),
+            ("/logout", _) => self.ask_app = Some("logout"),
+            ("/leave", _) if !root.is_empty() => fail(self, "/leave doesn't work in threads. Use it in the channel instead."),
+            // private channels ask first
+            ("/leave", _) if kind == "P" => self.leaving = Some(channel.to_string()),
+            ("/leave", _) if kind == "D" || kind == "G" => self.close_conversation(channel),
+            ("/leave", _) => self.leave_channel(channel),
+            ("/call", "start" | "join") if self.in_call.as_ref().is_some_and(|(h, _)| h.channel == channel) => fail(self, "You're already in this call."),
+            ("/call", "start" | "join") => self.join_call(channel),
+            ("/call", "leave") => self.leave_call(),
+            _ if NOT_HERE.iter().any(|n| !n.contains(' ') && cmd[1..] == **n) || (cmd == "/call" && NOT_HERE.contains(&format!("call {sub}").as_str())) => {
+                fail(self, &format!("{} isn't available in this app yet.", if cmd == "/call" { format!("/call {sub}") } else { cmd.clone() }))
+            }
+            _ => {
+                let team = self.channels.iter().find(|c| c.id == channel).map(|c| c.team_id.clone()).filter(|t| !t.is_empty()).or(self.team.clone()).unwrap_or_default();
+                let (c, r, t) = (channel.to_string(), root.to_string(), text.to_string());
+                let command = format!("{cmd}{}", &text[name.len()..]);
+                self.spawn(move |api| match api.run_command(&team, &c, &r, &command) {
+                    Ok(v) => Ev::CommandDone(v["goto_location"].as_str().unwrap_or_default().to_string()),
+                    Err(ApiError::Other(why)) => Ev::CommandFailed(c.clone(), r.clone(), t.clone(), why),
+                    Err(e) => err_ev(e),
+                });
+            }
+        }
+    }
+
+    /// Go where a slash command says: a channel or person on this server, else the browser.
+    /// False when it's a channel that isn't in the list (yet).
+    fn go_to(&mut self, to: &str) -> bool {
+        let path = to.strip_prefix(self.url.trim_end_matches('/')).unwrap_or(to).to_string();
+        if path.starts_with("https://") || path.starts_with("http://") {
+            self.bus.ctx.open_url(egui::OpenUrl::new_tab(path));
+            return true;
+        }
+        let parts: Vec<&str> = path.split(['?', '#']).next().unwrap_or_default().trim_matches('/').split('/').collect();
+        let [team, place, name] = parts[..] else { return true };
+        if let (Some(user), "messages") = (name.strip_prefix('@'), place) {
+            let (me, user) = (self.me.id.clone(), user.to_string());
+            self.spawn(move |api| api.user_by_username(&user).and_then(|u| api.direct_channel(&me, &u.id)).map(Ev::DmReady).unwrap_or_else(err_ev));
+            return true;
+        }
+        let team = self.teams.iter().find(|t| t.name == team).map(|t| t.id.clone()).unwrap_or_default();
+        let Some(id) = self.channels.iter().find(|c| (c.name == name || c.id == name) && (c.team_id.is_empty() || c.team_id == team)).map(|c| c.id.clone()) else { return false };
+        self.go_to_channel(&id);
+        true
+    }
+
+    /// Open a channel in whichever team it belongs to.
+    pub fn go_to_channel(&mut self, id: &str) {
+        if let Some(t) = self.channels.iter().find(|c| c.id == id).map(|c| c.team_id.clone()).filter(|t| !t.is_empty()) {
+            self.team = Some(t);
+        }
+        self.open_channel(id);
+    }
+
+    /// "Find Channels": channels and people by any word of their name, best match first; with
+    /// nothing typed, unread ones and then the most recently read.
+    pub fn find(&self, typed: &str) -> Vec<Found> {
+        let q = typed.trim().trim_start_matches(['@', '~']).to_lowercase();
+        let rank = |text: &str| -> Option<u8> {
+            let t = text.to_lowercase();
+            if t.starts_with(&q) {
+                Some(0)
+            } else if t.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
+                Some(1)
+            } else {
+                t.contains(&q).then_some(2)
+            }
+        };
+        let mut v: Vec<((u8, bool, i64, String), Found)> = vec![];
+        let mut have = HashSet::new();
+        for c in &self.channels {
+            let title = self.channel_title(c);
+            let mut about = String::new();
+            let mut person = None;
+            if c.kind == "D" {
+                let other = c.name.split("__").find(|id| *id != self.me.id).unwrap_or(&self.me.id);
+                have.insert(other.to_string());
+                about = self.users.get(other).map(full_name).unwrap_or_default();
+                person = Some(other.to_string());
+            } else if self.teams.len() > 1 {
+                about = self.teams.iter().find(|t| t.id == c.team_id).map(|t| t.display_name.clone()).unwrap_or_default();
+            }
+            if q.is_empty() && self.channel.as_deref() == Some(&c.id) {
+                continue;
+            }
+            let by_name = person.as_ref().and_then(|_| rank(&about));
+            let Some(r) = rank(&title).into_iter().chain(by_name).min() else { continue };
+            let seen = self.members.get(&c.id).map_or(0, |m| m.last_viewed_at);
+            let unread = self.unread(c);
+            v.push(((r, q.is_empty() && !unread, -seen, title.clone()), Found { channel: Some(c.id.clone()), person, title, about, unread, private: c.kind == "P" }));
+        }
+        if !q.is_empty() {
+            for u in self.users.values().filter(|u| u.delete_at == 0 && !u.username.is_empty() && !have.contains(&u.id)) {
+                let about = full_name(u);
+                let Some(r) = rank(&u.username).into_iter().chain(rank(&about)).min() else { continue };
+                v.push(((r, false, 0, u.username.clone()), Found { channel: None, person: Some(u.id.clone()), title: u.username.clone(), about, unread: false, private: false }));
+            }
+        }
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.into_iter().take(10).map(|(_, f)| f).collect()
     }
 
     /// Join (or start) the call in a channel, inside the app; leaves any other call first.
@@ -1780,6 +2043,77 @@ mod tests {
         let elsewhere: Post = serde_json::from_value(post("p3", "not-mine", "bob", "", "hi")).unwrap();
         s.apply(Ev::Permalink(Some(elsewhere), "https://x/t/pl/p3".into()), true);
         assert_eq!(s.channel.as_deref(), Some("random"), "a channel we're not in stays for the browser");
+    }
+
+    /// "@na" offers the specials and the people whose username or name starts with it.
+    #[test]
+    fn mention_suggestions() {
+        let mut s = session();
+        for (id, first) in [("nadia", "Ann"), ("bob", "Nathan"), ("carol", "")] {
+            s.users.insert(id.into(), User { id: id.into(), username: id.into(), first_name: first.into(), ..Default::default() });
+        }
+        s.set_mention("main_box", Some("@na".into()));
+        let names: Vec<String> = s.mention_matches("main_box").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["@nadia", "@bob"], "username first, then by name");
+        assert!(s.mention_matches("thread_box").is_empty(), "only the box being typed in");
+        s.set_mention("main_box", Some("@a".into()));
+        assert_eq!(s.mention_matches("main_box")[0].0, "@all");
+        s.set_mention("main_box", None);
+        assert!(s.mention_matches("main_box").is_empty());
+    }
+
+    /// "/" offers the server's commands that work here, and only those that go on from what's typed.
+    #[test]
+    fn slash_command_suggestions() {
+        let mut s = session();
+        let cmd = |c: &str, hint: &str| (c.to_string(), hint.to_string(), format!("about {c}"));
+        s.set_mention("main_box", Some("/".into()));
+        s.apply(Ev::Commands("/".into(), vec![cmd("away", ""), cmd("echo", "[text]"), cmd("search", "")]), true);
+        assert_eq!(s.mention_matches("main_box"), [("/away".into(), "about away".into()), ("/echo".into(), "[text]  about echo".into())], "no /search: this app can't");
+        s.set_mention("main_box", Some("/EC".into()));
+        assert_eq!(s.mention_matches("main_box").len(), 1);
+        s.set_mention("main_box", Some("/echo hi".into()));
+        assert!(s.mention_matches("main_box").is_empty(), "never offers to undo what's typed");
+        s.apply(Ev::Commands("/".into(), vec![]), true);
+        assert_eq!(s.commands.len(), 3, "a late answer for something typed earlier is ignored");
+    }
+
+    /// Commands about the app run here; a command that fails goes back to the message box.
+    #[test]
+    fn slash_commands_run() {
+        let mut s = session();
+        s.send("general", "/settings", "");
+        assert_eq!(s.ask_app.take(), Some("settings"));
+        s.channels[0].kind = "P".into();
+        s.send("general", "/leave", "");
+        assert_eq!(s.leaving.as_deref(), Some("general"), "a private channel asks first");
+        s.send("general", "/call start", "");
+        assert!(s.in_call.is_some());
+        s.send("general", "/call leave", "");
+        assert!(s.in_call.is_none());
+        s.apply(Ev::CommandFailed("general".into(), String::new(), "/nope".into(), "not found".into()), true);
+        assert_eq!(s.drafts["general"], "/nope");
+        s.teams = vec![serde_json::from_value(json!({"id": "t1", "name": "bsw", "display_name": "BSW"})).unwrap()];
+        s.apply(Ev::CommandDone("http://127.0.0.1:9/bsw/channels/random".into()), true);
+        assert_eq!(s.channel.as_deref(), Some("random"), "goes where the command says");
+        s.apply(Ev::CommandDone("/bsw/channels/brand-new".into()), true);
+        assert_eq!(s.goto.as_deref(), Some("/bsw/channels/brand-new"), "waits for the channel list");
+    }
+
+    #[test]
+    fn find_channels() {
+        let mut s = session();
+        s.users.insert("bob".into(), User { id: "bob".into(), username: "bob".into(), first_name: "Robert".into(), ..Default::default() });
+        s.users.insert("rosa".into(), User { id: "rosa".into(), username: "rosa".into(), ..Default::default() });
+        s.members.get_mut("random").unwrap().last_viewed_at = 5;
+        s.members.get_mut("dm").unwrap().last_viewed_at = 9;
+        let titles = |s: &Session, q: &str| s.find(q).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        assert_eq!(titles(&s, ""), ["bob", "random"], "recent first, without the open one");
+        s.members.get_mut("random").unwrap().msg_count = 1;
+        assert_eq!(titles(&s, ""), ["random", "bob"], "unread before that");
+        assert_eq!(titles(&s, "ro"), ["bob", "rosa"], "people by name too");
+        assert_eq!(titles(&s, "~RAN"), ["random"]);
+        assert!(s.find("zzz").is_empty());
     }
 
     /// A message that came while the window was in the background is read once the window
