@@ -147,7 +147,7 @@ impl App {
         v.window_fill = mix(t.center_bg, 0.04);
         v.faint_bg_color = mix(t.center_bg, 0.06);
         v.extreme_bg_color = mix(t.center_bg, if dark { 0.05 } else { 0.03 });
-        v.code_bg_color = mix(t.center_bg, 0.08);
+        v.code.bg_color = mix(t.center_bg, 0.08);
         v.override_text_color = Some(t.center_text);
         v.hyperlink_color = t.link;
         v.selection.bg_fill = t.button_bg.gamma_multiply(0.5);
@@ -277,8 +277,8 @@ impl App {
             let done = self.shot_done.clone();
             let c2 = ctx.clone();
             ctx.request_screenshot(move |img| {
-                let [w, h] = img.size;
-                let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+                let [w, h] = img.resolution();
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
                 if let Some(dir) = std::path::Path::new(&path).parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -2279,7 +2279,7 @@ fn picture(ui: &mut egui::Ui, s: &Session, key: &str, size_hint: (i64, i64), act
         actions.push(Action::LoadImage(key.to_string()));
     }
     let (w, h) = match pic {
-        Some(Pic::Ready(t)) => (t.size()[0] as f32, t.size()[1] as f32),
+        Some(Pic::Ready(t)) => (t.resolution()[0] as f32, t.resolution()[1] as f32),
         _ if size_hint.0 > 0 && size_hint.1 > 0 => (size_hint.0 as f32, size_hint.1 as f32),
         _ => (240.0, 135.0),
     };
@@ -3316,7 +3316,7 @@ fn lightbox(ctx: &egui::Context, s: &mut Session, download_dir: &str) {
         let mut on_picture = false;
         match &tex {
             Some(t) => {
-                let size = t.size_vec2();
+                let size = t.resolution_vec2();
                 let scale = (area.width() / size.x).min(area.height() / size.y).min(2.0);
                 let rect = egui::Rect::from_center_size(area.center(), size * scale);
                 egui::Image::new(egui::load::SizedTexture::new(t.id(), rect.size())).paint_at(ui, rect);
