@@ -4,7 +4,7 @@
 
 A native desktop client for Mattermost servers (Rust + egui), no Electron or web view.
 
-## What works (0.2.0)
+## What works (0.3.0)
 
 **Servers and signing in**
 - Several servers, each with its own sign-in; add, edit and remove them. Servers set up
@@ -88,7 +88,7 @@ can't write to) opens the release page instead. Only numbered versions count, no
 ## Downloads
 The repo's Releases page has each version and "Latest build", updated each
 time a change lands on `main` and passes on all three systems. Each has the Linux, macOS (Apple
-Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.3.0 && git push
+Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.4.0 && git push
 --tags`).
 
 All need Rust from https://rustup.rs and CMake (it builds Opus, the calls' voice codec) (macOS also the Xcode command line tools:

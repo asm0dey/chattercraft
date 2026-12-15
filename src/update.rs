@@ -280,18 +280,25 @@ mod tests {
         assert_eq!(now, b"old");
     }
 
-    /// `cargo test live_release -- --ignored`: GitHub's answer has what an update needs. Not on
-    /// GitHub's own machines, which share its limit on questions.
+    /// `cargo test live_release -- --ignored`: a whole update from the real latest release (0.3.0
+    /// or later). Not on GitHub's own machines, which share its limit on questions.
     #[test]
     #[ignore]
-    fn live_release_is_complete() {
+    fn live_release_installs() {
         if std::env::var_os("CI").is_some() {
             return;
         }
-        let rel = latest_after(LATEST, "0.0.1").unwrap().expect("a release");
-        assert_eq!(rel.sha256.len(), 64);
-        let bytes = get(&rel.url).unwrap().bytes().unwrap();
-        let got: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(got, rel.sha256);
+        let rel = latest_after(LATEST, "0.2.0").unwrap().expect("a release after 0.2.0");
+        assert_eq!(latest_after(LATEST, &rel.version).unwrap(), None);
+        let dir = temp("live");
+        let mac = cfg!(target_os = "macos");
+        let place = dir.join(if mac { "Chattercraft.app" } else if cfg!(windows) { "chattercraft.exe" } else { "chattercraft" });
+        let program = if mac { place.join("Contents/MacOS/chattercraft") } else { place.clone() };
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "old").unwrap();
+        install_to(&rel, &place).unwrap();
+        let says = Command::new(&program).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&says.stdout).contains(&rel.version));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
