@@ -4,7 +4,7 @@
 
 A native desktop client for Mattermost servers (Rust + egui), no Electron or web view.
 
-## What works (0.1.0)
+## What works (0.2.0)
 
 **Servers and signing in**
 - Several servers, each with its own sign-in; add, edit and remove them. Servers set up
@@ -78,9 +78,9 @@ The program is `target\release\chattercraft.exe`. Signing in through single sign
 the browser's return link for your user the first time you use it.
 
 ## Downloads
-The repo's Releases page has each version (the first is 0.1.0) and "Latest build", updated each
+The repo's Releases page has each version and "Latest build", updated each
 time a change lands on `main` and passes on all three systems. Each has the Linux, macOS (Apple
-Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.2.0 && git push
+Silicon) and Windows builds. A new version is made by tagging it (`git tag v0.3.0 && git push
 --tags`).
 
 All need Rust from https://rustup.rs (macOS also the Xcode command line tools:
