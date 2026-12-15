@@ -213,6 +213,7 @@ impl App {
             let note = match &ev {
                 crate::session::Ev::Info(t) if !t.is_empty() => Some((t.clone(), false)),
                 crate::session::Ev::Error(e) if self.sessions[i].phase == Phase::Ready => Some((e.clone(), true)),
+                crate::session::Ev::CommandFailed(.., why) | crate::session::Ev::Call(_, crate::call::Status::Ended(why)) if !why.is_empty() => Some((why.clone(), true)),
                 _ => None,
             };
             let expired = matches!(ev, crate::session::Ev::Expired);
@@ -688,6 +689,17 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("{team_name} ▾")).color(th().sidebar_header_text).family(crate::markdown::bold()).size(18.0))
                         .on_hover_text(format!("Signed in as @{}", s.me.username));
+                    ui.add_space(8.0);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::click());
+                    let text = faded(th().sidebar_text, 0.72);
+                    ui.painter().rect_filled(r, 4, faded(th().sidebar_text, if resp.hovered() { 0.16 } else { 0.08 }));
+                    let c = r.left_center() + Vec2::new(15.0, -1.0);
+                    ui.painter().circle_stroke(c, 4.5, Stroke::new(1.5, text));
+                    ui.painter().line_segment([c + Vec2::splat(3.4), c + Vec2::splat(7.0)], Stroke::new(1.5, text));
+                    ui.painter().text(r.left_center() + Vec2::new(30.0, 0.0), egui::Align2::LEFT_CENTER, "Find channel", egui::FontId::proportional(14.0), text);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if MAC { "Find channels (Cmd+K)" } else { "Find channels (Ctrl+K)" }).clicked() {
+                        s.finder = Some(Default::default());
+                    }
                 });
                 if s.in_call.is_some() {
                     egui::Panel::bottom("call_bar")
@@ -1151,6 +1163,16 @@ impl eframe::App for App {
         if self.settings_open {
             self.settings_window(&ctx);
         }
+        let active = self.active();
+        match self.sessions.get_mut(active).and_then(|s| s.ask_app.take()) {
+            Some("settings") => self.settings_open = true,
+            Some("logout") => {
+                self.sessions[active].sign_out();
+                self.tokens.tokens.remove(&self.sessions[active].url);
+                self.tokens.save();
+            }
+            _ => {}
+        }
         self.dialogs(&ctx);
         self.toasts_ui(&ctx);
         self.open_permalinks(&ctx);
@@ -1396,7 +1418,17 @@ fn mention_at(text: &str, cursor: usize) -> Option<(usize, String)> {
     (before[at] == '@' && starts_word).then(|| (at, before[at + 1..].iter().collect::<String>().to_lowercase()))
 }
 
-/// @-autocomplete for a message box: who to offer (username, full name), and what is typed now.
+/// What is being completed at the cursor, with its "@" or "/" and where it starts (in chars): an
+/// "@name", or a slash command, which starts the message and may have spaces ("/call st").
+fn completing(text: &str, cursor: usize) -> Option<(usize, String)> {
+    if let Some((at, name)) = mention_at(text, cursor) {
+        return Some((at, format!("@{name}")));
+    }
+    let before: String = text.chars().take(cursor).collect();
+    (before.starts_with('/') && !before.contains('\n')).then_some((0, before))
+}
+
+/// Autocomplete for a message box: what to offer (text to put in, about it), and what is typed now.
 #[derive(Default)]
 struct Mention {
     matches: Vec<(String, String)>,
@@ -1406,16 +1438,22 @@ struct Mention {
 fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_send: bool, mention: &mut Mention) -> bool {
     let id = Id::unique(id);
     let focused = ui.memory(|m| m.has_focus(id));
-    // the list under an "@name": arrows choose, Enter or Tab puts the name in, Escape closes it
+    // the list for an "@name" or "/command": arrows choose, Enter or Tab puts it in, Escape closes it
     let cursor = egui::TextEdit::load_state(ui.ctx(), id).and_then(|st| st.cursor.char_range()).map(|r| r.primary.index.0);
-    let typing = cursor.and_then(|c| mention_at(text, c)).filter(|_| focused);
+    let typing = cursor.and_then(|c| completing(text, c)).filter(|_| focused);
     let pick_id = id.with("mention_pick");
     let closed_id = id.with("mention_closed");
     let closed = ui.data(|d| d.get_temp::<Option<(usize, String)>>(closed_id)).flatten();
     let open = typing.is_some() && !mention.matches.is_empty() && closed != typing;
-    let mut pick: usize = ui.data(|d| d.get_temp(pick_id)).unwrap_or(0).min(mention.matches.len().saturating_sub(1));
+    // the first one again whenever something else is typed
+    let typed = typing.as_ref().map(|t| t.1.clone()).unwrap_or_default();
+    let last = ui.data(|d| d.get_temp::<(usize, String)>(pick_id)).unwrap_or_default();
+    let before = if last.1 == typed { last.0.min(mention.matches.len().saturating_sub(1)) } else { 0 };
+    let mut pick = before;
     let mut chosen = None;
     if open {
+        // a command typed in full: Enter runs it
+        let whole = typed.starts_with('/') && mention.matches[pick].0.eq_ignore_ascii_case(typed.trim_end());
         ui.input_mut(|i| {
             let n = mention.matches.len();
             if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
@@ -1424,7 +1462,7 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
             if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
                 pick = (pick + n - 1) % n;
             }
-            if i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Tab) {
+            if (!whole && i.consume_key(egui::Modifiers::NONE, Key::Enter)) || i.consume_key(egui::Modifiers::NONE, Key::Tab) {
                 chosen = Some(pick);
             }
         });
@@ -1454,32 +1492,38 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
             if open {
                 // above the box, as in the web app
                 egui::Area::new(id.with("mention_list"))
+                    .fade_in(false)
                     .order(egui::Order::Foreground)
                     .fixed_pos(box_rect.left_top() - Vec2::new(12.0, 8.0))
                     .pivot(egui::Align2::LEFT_BOTTOM)
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_width(box_rect.width().min(480.0));
-                            for (i, (name, full)) in mention.matches.iter().enumerate() {
-                                let r = ui.horizontal(|ui| {
-                                    ui.set_width(ui.available_width());
-                                    let sel = i == pick;
-                                    ui.label(RichText::new(format!("@{name}")).strong().family(crate::markdown::bold()).color(if sel { th().link } else { th().center_text }));
-                                    if !full.is_empty() {
-                                        ui.label(RichText::new(full).weak());
+                            ui.set_width(box_rect.width().min(560.0));
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for (i, (put, about)) in mention.matches.iter().enumerate() {
+                                    let r = ui.horizontal(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(RichText::new(put).strong().family(crate::markdown::bold()).color(if i == pick { th().link } else { th().center_text }));
+                                        if !about.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(about).weak()).truncate().selectable(false));
+                                        }
+                                    });
+                                    let row = ui.interact(r.response.rect, id.with(("mention", i)), egui::Sense::click());
+                                    if i == pick {
+                                        ui.painter().rect_filled(r.response.rect.expand(2.0), 3, faded(th().link, 0.12));
+                                        if pick != before {
+                                            row.scroll_to_me(None);
+                                        }
                                     }
-                                });
-                                let row = ui.interact(r.response.rect, id.with(("mention", i)), egui::Sense::click());
-                                if i == pick {
-                                    ui.painter().rect_filled(r.response.rect.expand(2.0), 3, faded(th().link, 0.12));
+                                    // only a moving pointer chooses, so a resting one doesn't fight the arrows
+                                    if row.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                        pick = i;
+                                    }
+                                    if row.clicked() {
+                                        chosen = Some(i);
+                                    }
                                 }
-                                if row.hovered() {
-                                    pick = i;
-                                }
-                                if row.clicked() {
-                                    chosen = Some(i);
-                                }
-                            }
+                            });
                         });
                     });
             }
@@ -1522,7 +1566,7 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
     if let (Some(i), Some((at, _)), Some(c)) = (chosen, typing.as_ref(), cursor) {
         use egui::text::{CCursor, CCursorRange};
         let byte = |t: &str, c: usize| t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
-        let name = format!("@{} ", mention.matches[i].0);
+        let name = format!("{} ", mention.matches[i].0);
         let (a, b) = (byte(text, *at), byte(text, c));
         text.replace_range(a..b, &name);
         let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -1531,7 +1575,7 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
         ui.memory_mut(|m| m.request_focus(id));
         pick = 0;
     }
-    ui.data_mut(|d| d.insert_temp(pick_id, pick));
+    ui.data_mut(|d| d.insert_temp(pick_id, (pick, typed)));
     mention.query = typing.filter(|_| chosen.is_none()).map(|(_, q)| q);
     (send || send_key) && !text.trim().is_empty()
 }
@@ -1623,7 +1667,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
             prev = None;
         }
         let system = p.kind.starts_with("system_");
-        let same = prev.is_some_and(|q| q.user_id == p.user_id && p.create_at - q.create_at < 5 * 60 * 1000 && !q.kind.starts_with("system_") && q.root_id == p.root_id);
+        let same = !system && prev.is_some_and(|q| q.user_id == p.user_id && p.create_at - q.create_at < 5 * 60 * 1000 && !q.kind.starts_with("system_") && q.root_id == p.root_id);
         let key = format!("{}:{}", if center { "channel" } else { "thread" }, p.id);
         let highlight = ui.painter().add(egui::Shape::Noop);
         // "Click to open threads": a click on the message (not on its links or buttons) opens
@@ -1662,11 +1706,14 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
                             ui.label(RichText::new("📌 Pinned").small().weak());
                         }
                         ui.label(RichText::new(&time).small().weak());
+                        if p.kind == "system_ephemeral" {
+                            ui.label(RichText::new("(Only visible to you)").small().weak());
+                        }
                     });
                 }
                 if p.kind == "custom_calls" {
                     call_card(ui, s, p, actions);
-                } else if system {
+                } else if system && p.kind != "system_ephemeral" {
                     ui.add(egui::Label::new(RichText::new(&p.message).italics().weak()).wrap().selectable(true));
                 } else if !p.message.is_empty() {
                     let mut draw_emoji = |ui: &mut egui::Ui, name: &str| match emoji_image(s, name, 20.0, actions) {
@@ -1997,6 +2044,7 @@ fn action_bar(ui: &mut egui::Ui, s: &Session, p: &Post, rect: egui::Rect, key: &
 /// Profile card, edit box and delete confirmation for the active server.
 fn post_dialogs(ctx: &egui::Context, s: &mut Session, download_dir: &str) {
     lightbox(ctx, s, download_dir);
+    finder(ctx, s, download_dir);
     if let Some((key, at)) = s.profile.clone() {
         let user = s.user_by_key(&key).cloned();
         let mut close = false;
@@ -2658,6 +2706,8 @@ mod tests {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
+    /// Ctrl+K, from the web app rather than the desktop menu.
+    FindChannels,
     Settings,
     SignInToAnotherServer,
     Exit,
@@ -2696,6 +2746,7 @@ fn shortcut(cmd: Cmd) -> Option<egui::KeyboardShortcut> {
     let cs = M::COMMAND | M::SHIFT;
     let window_mods = if MAC { M::COMMAND | M::CTRL } else { M::CTRL | M::SHIFT };
     Some(match cmd {
+        Cmd::FindChannels => K::new(M::COMMAND, Key::K),
         Cmd::Settings => K::new(M::COMMAND, Key::Comma),
         Cmd::Exit => K::new(M::COMMAND, Key::Q),
         Cmd::Undo => K::new(M::COMMAND, Key::Z),
@@ -2839,7 +2890,7 @@ impl App {
     /// Keyboard shortcuts work without opening the menu.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let mut cmds = vec![
-            Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
+            Cmd::FindChannels, Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
             Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
         ];
         cmds.extend((0..self.cfg.servers.len().min(9)).map(Cmd::Server));
@@ -2857,6 +2908,11 @@ impl App {
         let active = self.active();
         let key = |k: Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
         match cmd {
+            Cmd::FindChannels => {
+                if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
+                    s.finder = if s.finder.is_some() { None } else { Some(Default::default()) };
+                }
+            }
             Cmd::Settings => self.settings_open = true,
             Cmd::ShowServers => {
                 self.settings_open = true;
@@ -3033,6 +3089,41 @@ mod narrow_tests {
 }
 
 #[cfg(test)]
+mod finder_tests {
+    use super::*;
+
+    /// "Find Channels" with these keys pressed in it; returns the session after.
+    fn press(keys: &[Key]) -> Session {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut s = Session::new(1, "http://127.0.0.1:9", None, Bus { tx, ctx: ctx.clone() });
+        s.channels = ["alpha", "beta"].iter().map(|n| serde_json::from_value(serde_json::json!({"id": n, "type": "O", "name": n, "display_name": n})).unwrap()).collect();
+        s.finder = Some(Default::default());
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| finder(&ctx, &mut s, ""));
+            out.textures_delta.clear();
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for k in keys {
+            frame(vec![egui::Event::Key { key: *k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        }
+        s
+    }
+
+    #[test]
+    fn enter_opens_and_escape_closes() {
+        let s = press(&[Key::ArrowDown, Key::Enter]);
+        assert!(s.finder.is_none());
+        assert_eq!(s.channel.as_deref(), Some("beta"), "the second one");
+        let s = press(&[Key::Escape]);
+        assert!(s.finder.is_none(), "Esc closes it");
+        assert_eq!(s.channel, None);
+        assert!(press(&[]).finder.is_some(), "stays open otherwise");
+    }
+}
+
+#[cfg(test)]
 mod composer_tests {
     use super::*;
 
@@ -3085,11 +3176,26 @@ mod composer_tests {
     #[test]
     fn enter_picks_a_name() {
         // the cursor sits at the end once the box is focused
-        let (sent, text, _) = press_with("hi @bo", &[(Key::ArrowDown, egui::Modifiers::NONE), (Key::Enter, egui::Modifiers::NONE)], false, &["bob", "boris"]);
+        let (sent, text, _) = press_with("hi @bo", &[(Key::ArrowDown, egui::Modifiers::NONE), (Key::Enter, egui::Modifiers::NONE)], false, &["@bob", "@boris"]);
         assert!(!sent);
         assert_eq!(text, "hi @boris ");
         let (_, _, query) = press_with("hi @bo", &[], false, &[]);
-        assert_eq!(query.as_deref(), Some("bo"), "asks who matches");
+        assert_eq!(query.as_deref(), Some("@bo"), "asks who matches");
+    }
+
+    /// Enter completes a half-typed slash command, and runs one typed in full.
+    #[test]
+    fn slash_commands_complete_then_run() {
+        assert_eq!(completing("/call st", 8), Some((0, "/call st".into())));
+        assert_eq!(completing("/msg @bo", 8), Some((5, "@bo".into())), "a name inside a command");
+        assert_eq!(completing("and/or", 6), None);
+        let enter = [(Key::Enter, egui::Modifiers::NONE)];
+        let (sent, text, _) = press_with("/aw", &enter, false, &["/away"]);
+        assert!(!sent);
+        assert_eq!(text, "/away ");
+        let (sent, text, _) = press_with("/away", &enter, false, &["/away"]);
+        assert!(sent, "typed in full");
+        assert_eq!(text, "/away");
     }
 
     #[test]
@@ -3109,6 +3215,80 @@ mod composer_tests {
         let (sent, _) = press("```code", &[(Key::Enter, egui::Modifiers::COMMAND)], true);
         assert!(sent, "Ctrl+Enter sends");
     }
+}
+
+/// "Find Channels" (Ctrl+K): type part of a channel's or person's name; arrows choose, Enter
+/// opens, Escape closes.
+fn finder(ctx: &egui::Context, s: &mut Session, download_dir: &str) {
+    let Some((mut typed, mut pick)) = s.finder.clone() else { return };
+    let found = s.find(&typed);
+    let n = found.len().max(1);
+    pick = pick.min(n - 1);
+    let mut open = ctx.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+            pick = (pick + 1) % n;
+        }
+        if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+            pick = (pick + n - 1) % n;
+        }
+        i.consume_key(egui::Modifiers::NONE, Key::Enter).then_some(pick)
+    });
+    let mut actions = vec![];
+    let mut changed = false;
+    let modal = egui::Modal::new(Id::unique("find_channels")).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 60.0).min(560.0));
+        ui.label(RichText::new("Find Channels").size(20.0).family(crate::markdown::bold()));
+        ui.label(RichText::new("Type to find a channel or person. Use the arrows to browse, Enter to select, Esc to dismiss.").weak());
+        ui.add_space(6.0);
+        let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("Find channel").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+        r.request_focus();
+        changed = r.changed();
+        ui.add_space(6.0);
+        if found.is_empty() {
+            ui.label(RichText::new("Nothing found.").weak());
+        }
+        for (i, f) in found.iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+            if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                pick = i;
+            }
+            if i == pick {
+                ui.painter().rect_filled(r, 4, faded(th().button_bg, 0.16));
+            }
+            let icon = egui::Rect::from_center_size(r.left_center() + Vec2::new(20.0, 0.0), Vec2::splat(24.0));
+            match &f.person {
+                Some(u) => paint_avatar(ui, s, u, icon, &mut actions),
+                None => paint_channel_icon(ui.painter(), icon.center(), f.private, faded(th().center_text, 0.64)),
+            }
+            let mut line = ui.new_child(egui::UiBuilder::new().max_rect(r.with_min_x(r.min.x + 42.0).with_max_x(r.max.x - 8.0)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let title = RichText::new(&f.title).color(th().center_text);
+            line.add(egui::Label::new(if f.unread { title.strong().family(crate::markdown::bold()) } else { title }).truncate().selectable(false));
+            if !f.about.is_empty() {
+                line.add(egui::Label::new(RichText::new(&f.about).weak()).truncate().selectable(false));
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = Some(i);
+            }
+        }
+    });
+    if changed {
+        pick = 0;
+        if !typed.trim().is_empty() {
+            s.ask_people(typed.trim().trim_start_matches(['@', '~']));
+        }
+    }
+    let target = open.and_then(|i| found.get(i));
+    s.finder = (target.is_none() && !modal.should_close()).then_some((typed, pick));
+    if let Some(f) = target {
+        match (&f.channel, &f.person) {
+            (Some(c), _) => s.go_to_channel(c),
+            (None, Some(u)) => s.open_dm(u),
+            _ => {}
+        }
+        // ready to write there
+        ctx.memory_mut(|m| m.request_focus(Id::unique("main_box")));
+    }
+    apply_actions(s, actions, download_dir);
 }
 
 /// The picture viewer: the picture large over a dark backdrop, its name, Download / Open in
