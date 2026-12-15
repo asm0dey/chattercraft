@@ -13,6 +13,9 @@ pub const APP_NAME: &str = "Chattercraft";
 pub const LOGO_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 use crate::theme::th;
+/// The narrowest the chat and the thread pane can be and still show their message box whole.
+const CHAT_MIN: f32 = 380.0;
+const THREAD_MIN: f32 = 360.0;
 const WARN: Color32 = Color32::from_rgb(0xcc, 0x8f, 0x00);
 
 fn faded(c: Color32, a: f32) -> Color32 {
@@ -677,7 +680,7 @@ impl App {
         // channel sidebar
         egui::Panel::left("channels")
             .default_size(240.0)
-            .size_range(180.0..=400.0)
+            .size_range(180.0..=(ui.available_width() - CHAT_MIN).clamp(180.0, 400.0))
             .frame(egui::Frame::new().fill(th().sidebar_bg))
             .show(ui, |ui| {
                 let team_name = s.teams.iter().find(|t| Some(&t.id) == s.team.as_ref()).map(|t| t.display_name.clone()).unwrap_or_default();
@@ -758,7 +761,8 @@ impl App {
 
         // thread pane
         if let Some(root) = s.thread.clone() {
-            egui::Panel::right("thread").default_size(380.0).size_range(280.0..=600.0).show(ui, |ui| {
+            let room = ui.available_width();
+            let pane = |ui: &mut egui::Ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Thread").strong().family(crate::markdown::bold()).size(16.0));
@@ -795,7 +799,15 @@ impl App {
                     s.typed(&cid, &root);
                 }
                 s.set_mention("thread_box", mention.query);
-            });
+            };
+            if room < CHAT_MIN + THREAD_MIN {
+                // no room for both (half a screen, say): the thread covers the chat until closed
+                egui::CentralPanel::default().show(ui, pane);
+                apply_actions(s, actions, &download_dir);
+                post_dialogs(ui.ctx(), s, &download_dir);
+                return;
+            }
+            egui::Panel::right("thread").default_size(380.0).size_range(THREAD_MIN..=(room - CHAT_MIN).min(600.0)).show(ui, pane);
         }
 
         let Some(cid) = s.channel.clone() else {
@@ -898,7 +910,7 @@ impl App {
         let tabs: &[&str] = if signed_in { &["Desktop App", "Servers", "Notifications", "Display", "Sidebar", "Advanced"] } else { &["Desktop App", "Servers"] };
         self.settings_tab = self.settings_tab.min(tabs.len() - 1);
         egui::Modal::new(Id::unique("settings")).show(ctx, |ui| {
-            ui.set_width(860.0);
+            ui.set_width((ui.ctx().content_rect().width() - 40.0).min(860.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Settings").size(22.0).family(crate::markdown::bold()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -922,7 +934,7 @@ impl App {
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.set_min_height(480.0);
-                    ui.set_width(600.0);
+                    ui.set_width(ui.available_width().min(600.0));
                     let edit = &mut self.settings_edit;
                     match tabs[self.settings_tab] {
                         "Desktop App" => {
@@ -2269,7 +2281,8 @@ fn link_preview(ui: &mut egui::Ui, s: &Session, p: &Post, e: &crate::api::Embed,
                 let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 64.0), egui::Sense::hover());
                 ui.painter().rect_filled(bar, 2, ui.visuals().widgets.noninteractive.bg_stroke.color);
                 ui.vertical(|ui| {
-                    ui.set_max_width(520.0);
+                    // a plain 520 would stretch a narrower pane, and every message after this one
+                    ui.set_max_width(ui.available_width().min(520.0));
                     if !site.is_empty() {
                         ui.label(RichText::new(site).small().weak());
                     }
@@ -2990,6 +3003,32 @@ mod remind_tests {
         assert!(at > chrono::Utc::now().timestamp());
         assert_eq!(local_time("2026-13-40", "09:00"), None);
         assert_eq!(local_time("2026-12-01", "9am"), None);
+    }
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::*;
+
+    /// A link preview stays inside a narrow pane instead of stretching the whole message list.
+    #[test]
+    fn link_preview_fits_a_narrow_pane() {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let s = Session::new(1, "http://127.0.0.1:9", None, Bus { tx, ctx: ctx.clone() });
+        let long = "A long description of the page that has to wrap. ".repeat(6);
+        let p: Post = serde_json::from_value(serde_json::json!({"id": "p", "channel_id": "c", "user_id": "u", "metadata": {"embeds": [
+            {"type": "opengraph", "url": "https://example.com", "data": {"title": "A page with a title that is long enough to wrap", "description": long, "site_name": "Example"}}]}}))
+        .unwrap();
+        let mut width = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(240.0, 600.0))), |ui| {
+                link_preview(ui, &s, &p, &p.metadata.embeds[0], &mut vec![]);
+                width = ui.min_rect().width();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(width > 100.0 && width <= 241.0, "{width}");
     }
 }
 
