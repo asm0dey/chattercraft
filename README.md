@@ -23,6 +23,9 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
 - Live updates: new, edited and deleted messages, reactions, "… is typing", and messages read
   on your other devices. It reconnects by itself after sleep or a network change and catches up.
 - A "New Messages" line above the first unread message.
+- Search messages: the box at the top, Ctrl+F (in the open channel) or `/search`, with the
+  server's filters (`from:`, `in:`, `on:`, `before:`, `after:`, `-word`, `"a phrase"`). A click
+  goes to the message. Ctrl+Shift+M shows recent mentions.
 
 **Writing and acting on messages**
 - Send messages and thread replies; Enter sends, Shift+Enter adds a line (or Ctrl+Enter to send,
@@ -30,7 +33,7 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
   @-mention suggestions as you type a name (arrows to choose, Enter or Tab to pick).
 - Slash commands: type "/" to see the ones your server offers (`/away`, `/msg`, `/join`...) and
   run them. Answers only you can see appear in the chat. A space before the "/" sends it as text.
-  Not here: `/search`, `/shortcuts`, `/marketplace`, and commands that open a form.
+  Not here: `/marketplace` and commands that open a form.
 - Reactions (one click for recent ones, or pick any emoji), reply, edit, delete, pin, save,
   follow or unfollow a thread, mark as unread, copy text or link, and reminders.
 - Right-click links to open or copy them. Links to a message on your server open that message
@@ -51,10 +54,12 @@ A native desktop client for Mattermost servers (Rust + egui), no Electron or web
   (Settings, Notifications), also while the window is minimized.
 - Unread mention count in the window title, on the Linux launcher icon and the macOS Dock.
 - Your Mattermost theme and display settings (clock, link previews, join/leave messages, and more).
+- The web app's common keys: Alt+Up/Down between channels, Up to edit your last message, Ctrl+B...
+  Ctrl+/ lists them all.
 - The official app's menus and keyboard shortcuts: zoom, full screen, reload, switching servers
   and tabs.
 
-**Not yet:** search, the Threads and Drafts views, sending files, forwarding messages, sidebar
+**Not yet:** searching files, the Threads and Drafts views, sending files, forwarding messages, sidebar
 categories you made, online status dots, editing your profile, calls inside the app, and plugins.
 
 ## Linux

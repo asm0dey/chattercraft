@@ -183,6 +183,10 @@ pub struct Post {
     pub metadata: PostMeta,
 }
 
+/// Most messages one search brings.
+// shortcut: no further pages, add "Load more" when the first 100 turn out too few
+pub const SEARCH_PAGE: usize = 100;
+
 #[derive(Deserialize)]
 struct PostList {
     #[serde(default)]
@@ -267,6 +271,15 @@ impl Api {
     /// Runs a slash command; the answer says where to go next, if anywhere (`goto_location`).
     pub fn run_command(&self, team: &str, channel: &str, root: &str, command: &str) -> R<serde_json::Value> {
         self.post("commands/execute", &json!({"team_id": team, "channel_id": channel, "root_id": root, "command": command}))
+    }
+    /// Messages matching `terms` (with from:, in:, before: ... as the server reads them), newest
+    /// first. `any`: one matching word is enough.
+    pub fn search_posts(&self, team: &str, terms: &str, any: bool) -> R<Vec<Post>> {
+        let offset = chrono::Local::now().offset().local_minus_utc();
+        let body = json!({"terms": terms, "is_or_search": any, "time_zone_offset": offset, "include_deleted_channels": false, "page": 0, "per_page": SEARCH_PAGE});
+        let mut v = self.post::<PostList>(&format!("teams/{team}/posts/search"), &body)?.into_vec();
+        v.reverse();
+        Ok(v)
     }
     /// GET from a server plugin's own API (`/plugins/<id>/...`).
     pub fn plugin_get(&self, path: &str) -> R<serde_json::Value> {
@@ -704,6 +717,14 @@ mod tests {
             api.posts(&dm.id).unwrap().iter().any(|p| p.message.contains(&word) && !p.message.starts_with('/'))
         });
         assert!(posted, "/shrug posts its message");
+        // search finds it, newest first, and the in: filter holds
+        let hits = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            api.search_posts(&team, &word, false).unwrap().iter().any(|p| p.message.contains(&word))
+        });
+        assert!(hits, "search finds the message");
+        assert!(!api.search_posts(&team, &format!("in:@bob {word}"), false).unwrap().is_empty());
+        assert!(api.search_posts(&team, &format!("in:town-square {word}"), false).unwrap().is_empty());
         let ApiError::Other(why) = api.run_command(&team, &dm.id, "", "/no-such-command").unwrap_err() else { panic!() };
         assert!(why.contains("not found"), "{why}");
     }

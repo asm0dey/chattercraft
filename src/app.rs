@@ -35,6 +35,9 @@ struct ServerForm {
 }
 
 enum Action {
+    /// A search result was clicked; true: the pane covers the chat, so it has to go.
+    Found(Box<Post>, bool),
+    CloseSearch,
     JoinCall(String),
     LeaveCall,
     Team(String),
@@ -75,6 +78,7 @@ pub struct App {
     settings_open: bool,
     settings_tab: usize,
     settings_edit: Option<&'static str>,
+    shortcuts_open: bool,
     toasts: Vec<(String, Instant, bool)>,
     title: String,
     badge: crate::badge::Badge,
@@ -105,6 +109,7 @@ impl App {
             settings_open: false,
             settings_tab: 0,
             settings_edit: None,
+            shortcuts_open: false,
             toasts: vec![],
             title: String::new(),
             badge: crate::badge::Badge::new(),
@@ -553,6 +558,16 @@ impl App {
                         ui.painter().circle_filled(r.center(), 4.0, col);
                     }
                 }
+                if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
+                    ui.add_space(6.0);
+                    let width = ui.available_width() - 12.0;
+                    let tip = format!("Search messages ({} for this channel)", ui.ctx().format_shortcut(&shortcut(Cmd::Search).expect("has one")));
+                    if search_box(ui, if width < 110.0 { 30.0 } else { width.min(260.0) }, "Search", fg).on_hover_text(tip).clicked() {
+                        s.thread = None;
+                        s.search.open = true;
+                        s.search.focus = true;
+                    }
+                }
             });
         });
     }
@@ -690,13 +705,7 @@ impl App {
                     ui.label(RichText::new(format!("{team_name} ▾")).color(th().sidebar_header_text).family(crate::markdown::bold()).size(18.0))
                         .on_hover_text(format!("Signed in as @{}", s.me.username));
                     ui.add_space(8.0);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::click());
-                    let text = faded(th().sidebar_text, 0.72);
-                    ui.painter().rect_filled(r, 4, faded(th().sidebar_text, if resp.hovered() { 0.16 } else { 0.08 }));
-                    let c = r.left_center() + Vec2::new(15.0, -1.0);
-                    ui.painter().circle_stroke(c, 4.5, Stroke::new(1.5, text));
-                    ui.painter().line_segment([c + Vec2::splat(3.4), c + Vec2::splat(7.0)], Stroke::new(1.5, text));
-                    ui.painter().text(r.left_center() + Vec2::new(30.0, 0.0), egui::Align2::LEFT_CENTER, "Find channel", egui::FontId::proportional(14.0), text);
+                    let resp = search_box(ui, ui.available_width(), "Find channel", th().sidebar_text);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if MAC { "Find channels (Cmd+K)" } else { "Find channels (Ctrl+K)" }).clicked() {
                         s.finder = Some(Default::default());
                     }
@@ -708,23 +717,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(8.0);
-                    let team = s.team.clone().unwrap_or_default();
-                    let current = s.channel.clone().unwrap_or_default();
-                    let in_team = |c: &&crate::api::Channel| c.team_id == team || c.kind == "D" || c.kind == "G";
-                    let mut favs: Vec<_> = s.channels.iter().filter(in_team).filter(|c| s.is_favorite(&c.id)).collect();
-                    favs.sort_by_key(|c| s.channel_title(c).to_lowercase());
-                    let mut chans: Vec<_> =
-                        s.channels.iter().filter(|c| (c.kind == "O" || c.kind == "P") && c.team_id == team && !s.is_favorite(&c.id)).collect();
-                    chans.sort_by_key(|c| s.channel_title(c).to_lowercase());
-                    // closed conversations stay out of the list until a new message arrives
-                    let mut dms: Vec<_> = s
-                        .channels
-                        .iter()
-                        .filter(|c| (c.kind == "D" || c.kind == "G") && !s.is_favorite(&c.id) && (!s.is_hidden(c) || c.id == current))
-                        .collect();
-                    dms.sort_by_key(|c| std::cmp::Reverse(c.last_post_at));
-                    // "Number of direct messages to show" (Sidebar settings), 40 by default
-                    dms.truncate(s.pref("sidebar_settings", "limit_visible_dms_gms").and_then(|v| v.parse().ok()).unwrap_or(40));
+                    let [favs, chans, dms] = s.sidebar();
                     for (title, list) in [("FAVORITES", favs), ("CHANNELS", chans), ("DIRECT MESSAGES", dms)] {
                         if list.is_empty() && title == "FAVORITES" {
                             continue;
@@ -773,10 +766,13 @@ impl App {
 
         // thread pane
         if let Some(root) = s.thread.clone() {
-            let room = ui.available_width();
             let pane = |ui: &mut egui::Ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    // opened from the search results: they're still there behind it
+                    if s.search.open && ui.add(egui::Button::new(RichText::new("←").size(16.0)).frame(false)).on_hover_text("Back to search").clicked() {
+                        actions.push(Action::CloseThread);
+                    }
                     ui.label(RichText::new("Thread").strong().family(crate::markdown::bold()).size(16.0));
                     if let Some(c) = s.current_channel() {
                         ui.label(RichText::new(s.channel_title(c)).weak());
@@ -784,6 +780,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new("✕").size(16.0)).frame(false)).on_hover_text("Close").clicked() {
                             actions.push(Action::CloseThread);
+                            actions.push(Action::CloseSearch);
                         }
                     });
                 });
@@ -792,10 +789,14 @@ impl App {
                 let posts: Vec<&Post> = s.posts.get(&cid).map(|v| v.iter().filter(|p| p.id == root || p.root_id == root).collect()).unwrap_or_default();
                 let ctrl = ctrl_send(s, &s.thread_draft);
                 let typing = s.typing_text(&cid, &root);
+                let own = s.last_own_post(&cid, &root);
                 let mut typed = false;
                 let mut mention = Mention { matches: s.mention_matches("thread_box"), query: None };
                 egui::Panel::bottom("thread_composer").show(ui, |ui| {
                     ui.add_space(6.0);
+                    if s.thread_draft.is_empty() && ui.memory(|m| m.has_focus(Id::unique("thread_box"))) && pressed(ui.ctx(), egui::Modifiers::NONE, Key::ArrowUp) {
+                        actions.extend(own.clone().map(Action::Edit));
+                    }
                     let before = s.thread_draft.len();
                     if composer(ui, "thread_box", &mut s.thread_draft, "Reply to this thread...", ctrl, &mut mention) {
                         actions.push(Action::Send(cid.clone(), std::mem::take(&mut s.thread_draft), root.clone()));
@@ -805,21 +806,32 @@ impl App {
                     typing_line(ui, typing);
                 });
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    post_list(ui, s, &posts, false, &mut actions);
+                    // a linked or found reply: bring it into view until the person scrolls or clicks
+                    if let Some(r) = post_list(ui, s, &posts, false, &mut actions).filter(|_| s.pin_bottom_until.is_some_and(|t| std::time::Instant::now() < t)) {
+                        if ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_pressed()) {
+                            actions.push(Action::Unpin);
+                        } else {
+                            ui.scroll_to_rect_animation(r, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                        }
+                    }
                 });
                 if typed {
                     s.typed(&cid, &root);
                 }
                 s.set_mention("thread_box", mention.query);
             };
-            if room < CHAT_MIN + THREAD_MIN {
-                // no room for both (half a screen, say): the thread covers the chat until closed
-                egui::CentralPanel::default().show(ui, pane);
+            if side_pane(ui, pane) {
                 apply_actions(s, actions, &download_dir);
                 post_dialogs(ui.ctx(), s, &download_dir);
                 return;
             }
-            egui::Panel::right("thread").default_size(380.0).size_range(THREAD_MIN..=(room - CHAT_MIN).min(600.0)).show(ui, pane);
+        } else if s.search.open {
+            let covers = ui.available_width() < CHAT_MIN + THREAD_MIN;
+            if side_pane(ui, |ui| search_pane(ui, s, covers, &mut actions)) {
+                apply_actions(s, actions, &download_dir);
+                post_dialogs(ui.ctx(), s, &download_dir);
+                return;
+            }
         }
 
         let Some(cid) = s.channel.clone() else {
@@ -868,6 +880,15 @@ impl App {
         egui::Panel::bottom("composer").frame(egui::Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
             let ctrl = ctrl_send(s, s.drafts.get(&cid).map(String::as_str).unwrap_or(""));
             let mut mention = Mention { matches: s.mention_matches("main_box"), query: None };
+            if s.drafts.get(&cid).is_none_or(String::is_empty) && ui.memory(|m| m.has_focus(Id::unique("main_box"))) {
+                if pressed(ui.ctx(), egui::Modifiers::NONE, Key::ArrowUp) {
+                    actions.extend(s.last_own_post(&cid, "").map(Action::Edit));
+                }
+                if pressed(ui.ctx(), egui::Modifiers::SHIFT, Key::ArrowUp) {
+                    let last = s.posts.get(&cid).and_then(|v| v.iter().rev().find(|p| p.root_id.is_empty() && p.delete_at == 0 && !p.kind.starts_with("system_")));
+                    actions.extend(last.map(|p| Action::Thread(p.id.clone())));
+                }
+            }
             let draft = s.drafts.entry(cid.clone()).or_default();
             let before = draft.len();
             if composer(ui, "main_box", draft, &format!("Write to {title}"), ctrl, &mut mention) {
@@ -1166,12 +1187,16 @@ impl eframe::App for App {
         let active = self.active();
         match self.sessions.get_mut(active).and_then(|s| s.ask_app.take()) {
             Some("settings") => self.settings_open = true,
+            Some("shortcuts") => self.shortcuts_open = true,
             Some("logout") => {
                 self.sessions[active].sign_out();
                 self.tokens.tokens.remove(&self.sessions[active].url);
                 self.tokens.save();
             }
             _ => {}
+        }
+        if self.shortcuts_open {
+            self.shortcuts_open = shortcuts_dialog(&ctx);
         }
         self.dialogs(&ctx);
         self.toasts_ui(&ctx);
@@ -1190,6 +1215,11 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
             Action::Channel(c) => s.open_channel(&c),
             Action::Thread(r) => s.open_thread(&r),
             Action::CloseThread => s.thread = None,
+            Action::CloseSearch => s.search.open = false,
+            Action::Found(p, covers) => {
+                s.search.open &= !covers;
+                s.go_to_post(*p);
+            }
             Action::Send(c, t, r) => s.send(&c, &t, &r),
             Action::Download(id, name) => s.download(&id, &name, download_dir),
             Action::Profile(key, at) => s.show_profile(&key, at),
@@ -1479,6 +1509,13 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
             });
             at.map(|at| i.events.remove(at)).is_some()
         });
+    if focused {
+        for (mods, key, _, before, after) in FORMAT_KEYS {
+            if pressed(ui.ctx(), mods, key) {
+                wrap_selection(ui.ctx(), id, text, before, after);
+            }
+        }
+    }
     let mut send = false;
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -1578,6 +1615,22 @@ fn composer(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str, ctrl_sen
     ui.data_mut(|d| d.insert_temp(pick_id, (pick, typed)));
     mention.query = typing.filter(|_| chosen.is_none()).map(|(_, q)| q);
     (send || send_key) && !text.trim().is_empty()
+}
+
+/// Formatting shortcuts in a message box: keys, name, and the markdown put around the selection.
+const FORMAT_KEYS: [(egui::Modifiers, Key, &str, &str, &str); 3] = [
+    (egui::Modifiers::COMMAND, Key::B, "Bold", "**", "**"),
+    (egui::Modifiers::COMMAND, Key::I, "Italic", "*", "*"),
+    (egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT), Key::K, "Link", "[", "](https://)"),
+];
+
+/// Whether exactly these keys were pressed, taking the press. (egui's own `consume_key` also takes
+/// presses with Shift or Alt added, so Ctrl+R would swallow Ctrl+Shift+R.)
+fn pressed(ctx: &egui::Context, mods: egui::Modifiers, key: Key) -> bool {
+    ctx.input_mut(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.matches_exact(mods)));
+        at.map(|at| i.events.remove(at)).is_some()
+    })
 }
 
 /// Puts markdown around the selected text (or at the cursor); a `before` starting with a new line
@@ -1716,20 +1769,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
                 } else if system && p.kind != "system_ephemeral" {
                     ui.add(egui::Label::new(RichText::new(&p.message).italics().weak()).wrap().selectable(true));
                 } else if !p.message.is_empty() {
-                    let mut draw_emoji = |ui: &mut egui::Ui, name: &str| match emoji_image(s, name, 20.0, actions) {
-                        Some(img) => {
-                            ui.add(img).on_hover_text(format!(":{name}:"));
-                            true
-                        }
-                        None => match crate::emoji::glyph(name) {
-                            Some(g) => {
-                                ui.label(RichText::new(g).size(17.0)).on_hover_text(format!(":{name}:"));
-                                true
-                            }
-                            None => false,
-                        },
-                    };
-                    match crate::markdown::show(ui, &p.message, ui.visuals().hyperlink_color, &s.me.username, &mut draw_emoji) {
+                    match crate::markdown::show(ui, &p.message, ui.visuals().hyperlink_color, &s.me.username, &mut |ui, name| draw_emoji(ui, s, name, actions)) {
                         Some(m) if m.is_empty() => {
                             if center && click_to_reply {
                                 actions.push(Action::Thread(open_root.clone()));
@@ -1780,9 +1820,7 @@ fn post_list(ui: &mut egui::Ui, s: &Session, posts: &[&Post], center: bool, acti
         if jumped {
             let rect = row.response.rect;
             ui.painter().set(highlight, egui::Shape::rect_filled(rect.expand2(Vec2::new(8.0, 3.0)), 0, faded(th().mention_highlight_bg, 0.35)));
-            if center {
-                target = Some(rect);
-            }
+            target = Some(rect);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         if !system {
@@ -1897,6 +1935,175 @@ enum Glyph {
 }
 
 /// Small one-colour icons of the message action bar, drawn with shapes.
+/// The pane at the right (a thread, search). Without room for it beside the chat (half a screen,
+/// say) it covers the chat until closed; returns true then.
+fn side_pane(ui: &mut egui::Ui, pane: impl FnOnce(&mut egui::Ui)) -> bool {
+    let room = ui.available_width();
+    if room < CHAT_MIN + THREAD_MIN {
+        egui::CentralPanel::default().show(ui, pane);
+        return true;
+    }
+    egui::Panel::right("thread").default_size(380.0).size_range(THREAD_MIN..=(room - CHAT_MIN).min(600.0)).show(ui, pane);
+    false
+}
+
+/// What can be typed in a search besides words, as the web app's hints.
+const SEARCH_HINTS: [(&str, &str); 7] = [
+    ("from:", "Messages from a user"),
+    ("in:", "Messages in a channel"),
+    ("on:", "Messages on a date (2026-12-31)"),
+    ("before:", "Messages before a date"),
+    ("after:", "Messages after a date"),
+    ("-", "Exclude search terms"),
+    ("\"\"", "Messages with phrases"),
+];
+
+/// Search: the box, hints until something is searched, then the messages found, newest first.
+fn search_pane(ui: &mut egui::Ui, s: &mut Session, covers: bool, actions: &mut Vec<Action>) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(if s.search.mentions { "Recent Mentions" } else { "Search" }).strong().family(crate::markdown::bold()).size(16.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("✕").size(16.0)).frame(false)).on_hover_text("Close").clicked() {
+                actions.push(Action::CloseSearch);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let id = Id::unique("search_box");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+    if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        actions.push(Action::CloseSearch);
+    }
+    ui.add(egui::TextEdit::singleline(&mut s.search.typed).id(id).hint_text("Search messages").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+    if enter {
+        s.run_search();
+    }
+    if std::mem::take(&mut s.search.focus) {
+        cursor_to_end(ui.ctx(), id, &s.search.typed);
+    }
+    ui.add_space(4.0);
+    if s.search.busy {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.spinner();
+        });
+        return;
+    }
+    let mut hint = None;
+    match &s.search.found {
+        None => {
+            ui.label(RichText::new("Search options").strong().family(crate::markdown::bold()));
+            for (term, about) in SEARCH_HINTS {
+                let r = ui.horizontal(|ui| {
+                    let r = ui.add(egui::Button::new(RichText::new(term).strong().family(crate::markdown::bold())).small());
+                    ui.label(RichText::new(about).weak());
+                    r.clicked()
+                });
+                if r.inner {
+                    hint = Some(term);
+                }
+            }
+        }
+        Some(Err(why)) => {
+            ui.colored_label(th().error, why);
+        }
+        Some(Ok(found)) if found.is_empty() => {
+            ui.label(RichText::new(format!("No results for \u{201C}{}\u{201D}", s.search.asked)).strong().family(crate::markdown::bold()));
+            ui.label(RichText::new("Check the spelling or try another search.").weak());
+        }
+        Some(Ok(found)) => {
+            let n = found.len();
+            let count = if n >= api::SEARCH_PAGE { format!("The newest {n} messages") } else { format!("{n} message{}", if n == 1 { "" } else { "s" }) };
+            ui.label(RichText::new(count).small().weak());
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt(&s.search.asked).auto_shrink([false, false]).show(ui, |ui| {
+                for p in found {
+                    found_post(ui, s, p, covers, actions);
+                }
+            });
+        }
+    }
+    if let Some(term) = hint {
+        let t = &mut s.search.typed;
+        if !t.is_empty() && !t.ends_with(' ') {
+            t.push(' ');
+        }
+        t.push_str(term);
+        cursor_to_end(ui.ctx(), id, &s.search.typed);
+    }
+}
+
+/// Gives a text box the focus with the cursor after its text (inside closing quotes).
+fn cursor_to_end(ctx: &egui::Context, id: Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let at = text.chars().count() - usize::from(text.ends_with("\"\""));
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+    st.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// One search result: where and when, then the message; a click goes to it.
+fn found_post(ui: &mut egui::Ui, s: &Session, p: &Post, covers: bool, actions: &mut Vec<Action>) {
+    let (time, day) = fmt_time(p.create_at, s.clock_24h());
+    let place = s.channels.iter().find(|c| c.id == p.channel_id).map(|c| s.channel_title(c)).unwrap_or_else(|| "Another channel".into());
+    // the whole card takes clicks: last frame's area, added first so links and names on it win
+    let card_id = Id::unique(("found", &p.id));
+    let mut go = false;
+    let mut hovered = false;
+    if let Some(r) = ui.data(|d| d.get_temp::<egui::Rect>(card_id)) {
+        let resp = ui.interact(r, card_id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        go = resp.clicked();
+        hovered = resp.contains_pointer();
+    }
+    let fill = if hovered { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
+    let card = egui::Frame::new().fill(fill).corner_radius(4).inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(format!("{place}  ·  {day}")).small().weak()).truncate().selectable(false));
+        ui.horizontal_top(|ui| {
+            avatar(ui, s, &p.user_id, 32.0, actions);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(s.user_name(&p.user_id)).strong().family(crate::markdown::bold())).selectable(false));
+                    ui.label(RichText::new(&time).small().weak());
+                    if !p.root_id.is_empty() {
+                        ui.label(RichText::new("Reply in a thread").small().weak());
+                    }
+                });
+                match crate::markdown::show(ui, &p.message, ui.visuals().hyperlink_color, &s.me.username, &mut |ui, name| draw_emoji(ui, s, name, actions)) {
+                    Some(m) if m.is_empty() => go = true,
+                    Some(m) => actions.push(Action::Profile(m, ui.ctx().pointer_latest_pos().unwrap_or_default())),
+                    None => {}
+                }
+                for f in &p.metadata.files {
+                    ui.add(egui::Label::new(RichText::new(format!("📎 {}", f.name)).weak()).truncate().selectable(false));
+                }
+            });
+        });
+    });
+    ui.data_mut(|d| d.insert_temp(card_id, card.response.rect));
+    if go {
+        actions.push(Action::Found(Box::new(p.clone()), covers));
+    }
+    ui.separator();
+}
+
+/// An emoji inside a message, by name; false when there is no such emoji.
+fn draw_emoji(ui: &mut egui::Ui, s: &Session, name: &str, actions: &mut Vec<Action>) -> bool {
+    if let Some(img) = emoji_image(s, name, 20.0, actions) {
+        ui.add(img).on_hover_text(format!(":{name}:"));
+        return true;
+    }
+    let glyph = crate::emoji::glyph(name);
+    if let Some(g) = &glyph {
+        ui.label(RichText::new(g.clone()).size(17.0)).on_hover_text(format!(":{name}:"));
+    }
+    glyph.is_some()
+}
+
 /// One evenly sized cell of the message hover bar, highlighted under the pointer.
 fn bar_cell(ui: &mut egui::Ui, active: bool) -> (egui::Rect, egui::Response, Color32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), egui::Sense::click());
@@ -2373,7 +2580,20 @@ fn gear_button(ui: &mut egui::Ui, color: Color32) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A user's profile picture (round), with coloured initials until it loads. Clickable.
+/// A button that looks like a search field: magnifier and label (only the magnifier when narrow).
+fn search_box(ui: &mut egui::Ui, width: f32, label: &str, color: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::click());
+    let text = faded(color, 0.72);
+    ui.painter().rect_filled(r, 4, faded(color, if resp.hovered() { 0.16 } else { 0.08 }));
+    let c = r.left_center() + Vec2::new(15.0, -1.0);
+    ui.painter().circle_stroke(c, 4.5, Stroke::new(1.5, text));
+    ui.painter().line_segment([c + Vec2::splat(3.4), c + Vec2::splat(7.0)], Stroke::new(1.5, text));
+    if width > 80.0 {
+        ui.painter().text(r.left_center() + Vec2::new(30.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A telephone handset, as the web app's call icons.
 fn paint_phone(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     use std::f32::consts::PI;
@@ -2708,6 +2928,16 @@ mod tests {
 enum Cmd {
     /// Ctrl+K, from the web app rather than the desktop menu.
     FindChannels,
+    /// The rest of the web app's keys: search this channel, mentions, the channel above/below...
+    Search,
+    Mentions,
+    Shortcuts,
+    ChannelAbove,
+    ChannelBelow,
+    UnreadAbove,
+    UnreadBelow,
+    MessageBox,
+    JoinCall,
     Settings,
     SignInToAnotherServer,
     Exit,
@@ -2747,6 +2977,15 @@ fn shortcut(cmd: Cmd) -> Option<egui::KeyboardShortcut> {
     let window_mods = if MAC { M::COMMAND | M::CTRL } else { M::CTRL | M::SHIFT };
     Some(match cmd {
         Cmd::FindChannels => K::new(M::COMMAND, Key::K),
+        Cmd::Search => K::new(M::COMMAND, Key::F),
+        Cmd::Mentions => K::new(cs, Key::M),
+        Cmd::Shortcuts => K::new(M::COMMAND, Key::Slash),
+        Cmd::ChannelAbove => K::new(M::ALT, Key::ArrowUp),
+        Cmd::ChannelBelow => K::new(M::ALT, Key::ArrowDown),
+        Cmd::UnreadAbove => K::new(M::ALT | M::SHIFT, Key::ArrowUp),
+        Cmd::UnreadBelow => K::new(M::ALT | M::SHIFT, Key::ArrowDown),
+        Cmd::MessageBox => K::new(cs, Key::L),
+        Cmd::JoinCall => K::new(M::COMMAND | M::ALT, Key::S),
         Cmd::Settings => K::new(M::COMMAND, Key::Comma),
         Cmd::Exit => K::new(M::COMMAND, Key::Q),
         Cmd::Undo => K::new(M::COMMAND, Key::Z),
@@ -2837,6 +3076,7 @@ impl App {
                 Text(format!("Server Version {server_version}")),
                 Sep,
                 do_("User guide", Cmd::UserGuide),
+                do_("Keyboard shortcuts", Cmd::Shortcuts),
                 do_("Report a problem", Cmd::ReportProblem),
             ]),
         ]
@@ -2890,14 +3130,17 @@ impl App {
     /// Keyboard shortcuts work without opening the menu.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let mut cmds = vec![
-            Cmd::FindChannels, Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
+            Cmd::FindChannels, Cmd::Search, Cmd::Mentions, Cmd::Shortcuts, Cmd::ChannelAbove, Cmd::ChannelBelow, Cmd::UnreadAbove,
+            Cmd::UnreadBelow, Cmd::MessageBox, Cmd::JoinCall, Cmd::Settings, Cmd::Exit, Cmd::Reload, Cmd::ClearCacheAndReload, Cmd::Fullscreen, Cmd::ActualSize,
             Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
         ];
         cmds.extend((0..self.cfg.servers.len().min(9)).map(Cmd::Server));
         for cmd in cmds {
             debug_assert!(!text_box_handles(cmd));
             if let Some(sc) = shortcut(cmd) {
-                if ctx.input_mut(|i| i.consume_shortcut(&sc)) {
+                // "+" is Shift+"=" on many keyboards, so zooming isn't picky
+                let hit = if matches!(cmd, Cmd::ZoomIn | Cmd::ZoomOut) { ctx.input_mut(|i| i.consume_shortcut(&sc)) } else { pressed(ctx, sc.modifiers, sc.logical_key) };
+                if hit {
                     self.run(ctx, cmd);
                 }
             }
@@ -2911,6 +3154,24 @@ impl App {
             Cmd::FindChannels => {
                 if let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) {
                     s.finder = if s.finder.is_some() { None } else { Some(Default::default()) };
+                }
+            }
+            Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
+            Cmd::Search | Cmd::Mentions | Cmd::ChannelAbove | Cmd::ChannelBelow | Cmd::UnreadAbove | Cmd::UnreadBelow | Cmd::MessageBox | Cmd::JoinCall => {
+                let Some(s) = self.sessions.get_mut(active).filter(|s| s.phase == Phase::Ready) else { return };
+                match cmd {
+                    Cmd::Search => s.search_here(),
+                    Cmd::Mentions => s.recent_mentions(),
+                    Cmd::MessageBox => {
+                        let id = if s.thread.is_some() { "thread_box" } else { "main_box" };
+                        ctx.memory_mut(|m| m.request_focus(Id::unique(id)));
+                    }
+                    Cmd::JoinCall => {
+                        if let Some(c) = s.channel.clone().filter(|_| s.calls_on && s.in_call.is_none()) {
+                            s.join_call(&c);
+                        }
+                    }
+                    _ => s.step_sidebar(matches!(cmd, Cmd::ChannelBelow | Cmd::UnreadBelow), matches!(cmd, Cmd::UnreadAbove | Cmd::UnreadBelow)),
                 }
             }
             Cmd::Settings => self.settings_open = true,
@@ -3183,6 +3444,31 @@ mod composer_tests {
         assert_eq!(query.as_deref(), Some("@bo"), "asks who matches");
     }
 
+    #[test]
+    fn formatting_keys() {
+        let (_, text, _) = press_with("hi", &[(Key::B, egui::Modifiers::COMMAND)], false, &[]);
+        assert_eq!(text, "hi****", "at the cursor, with nothing selected");
+        let (_, text, _) = press_with("hi", &[(Key::B, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)], false, &[]);
+        assert_eq!(text, "hi", "only the exact keys");
+    }
+
+    /// Every shortcut belongs to one command only.
+    #[test]
+    fn shortcuts_do_not_clash() {
+        let ctx = egui::Context::default();
+        let all = [
+            Cmd::FindChannels, Cmd::Search, Cmd::Mentions, Cmd::Shortcuts, Cmd::ChannelAbove, Cmd::ChannelBelow, Cmd::UnreadAbove, Cmd::UnreadBelow, Cmd::MessageBox,
+            Cmd::JoinCall, Cmd::Settings, Cmd::Exit, Cmd::Undo, Cmd::Redo, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::SelectAll, Cmd::Reload, Cmd::ClearCacheAndReload,
+            Cmd::Fullscreen, Cmd::ActualSize, Cmd::ZoomIn, Cmd::ZoomOut, Cmd::Back, Cmd::Forward, Cmd::ShowServers, Cmd::NextTab, Cmd::PreviousTab,
+        ];
+        let mut keys: Vec<String> = all.iter().map(|c| ctx.format_shortcut(&shortcut(*c).unwrap())).collect();
+        keys.extend(FORMAT_KEYS.iter().map(|(m, k, ..)| ctx.format_shortcut(&egui::KeyboardShortcut::new(*m, *k))));
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
+
     /// Enter completes a half-typed slash command, and runs one typed in full.
     #[test]
     fn slash_commands_complete_then_run() {
@@ -3215,6 +3501,78 @@ mod composer_tests {
         let (sent, _) = press("```code", &[(Key::Enter, egui::Modifiers::COMMAND)], true);
         assert!(sent, "Ctrl+Enter sends");
     }
+}
+
+/// "Keyboard Shortcuts" (Ctrl+/): what each key does, from the same table the keys run from.
+/// Returns false once closed.
+fn shortcuts_dialog(ctx: &egui::Context) -> bool {
+    let key = |c: Cmd| {
+        let names = [("Comma", ","), ("Equals", "="), ("Minus", "-"), ("Slash", "/"), ("OpenBracket", "["), ("CloseBracket", "]")];
+        names.iter().fold(ctx.format_shortcut(&shortcut(c).expect("listed ones have keys")), |t, (name, sign)| t.replace(name, sign))
+    };
+    let cmds = |list: &[(&str, Cmd)]| list.iter().map(|(l, c)| (l.to_string(), key(*c))).collect::<Vec<_>>();
+    let text = |list: &[(&str, &str)]| list.iter().map(|(l, k)| (l.to_string(), k.to_string())).collect::<Vec<_>>();
+    let mut messages = text(&[
+        ("Edit your last message (empty box)", "Up"),
+        ("Reply to the last message (empty box)", "Shift+Up"),
+        ("New line", "Shift+Enter"),
+        ("Mention someone", "@name, Tab"),
+        ("Slash command", "/command, Tab"),
+    ]);
+    messages.extend(FORMAT_KEYS.iter().map(|(m, k, name, ..)| (name.to_string(), ctx.format_shortcut(&egui::KeyboardShortcut::new(*m, *k)))));
+    let left = [
+        ("Navigation", cmds(&[
+            ("Previous channel", Cmd::ChannelAbove), ("Next channel", Cmd::ChannelBelow), ("Previous unread channel", Cmd::UnreadAbove), ("Next unread channel", Cmd::UnreadBelow),
+            ("Find a channel or person", Cmd::FindChannels), ("Recent mentions", Cmd::Mentions), ("Go to the message box", Cmd::MessageBox),
+            ("Back in history", Cmd::Back), ("Forward in history", Cmd::Forward), ("Settings", Cmd::Settings), ("Join call in this channel", Cmd::JoinCall),
+        ])),
+        ("Search", cmds(&[("Search in this channel", Cmd::Search)])),
+    ];
+    let right = [
+        ("Messages", messages),
+        ("App", cmds(&[
+            ("Zoom in", Cmd::ZoomIn), ("Zoom out", Cmd::ZoomOut), ("Actual size", Cmd::ActualSize), ("Full screen", Cmd::Fullscreen),
+            ("Reload", Cmd::Reload), ("Show servers", Cmd::ShowServers), ("Keyboard shortcuts", Cmd::Shortcuts),
+        ])),
+    ];
+    let mut close = false;
+    let modal = egui::Modal::new(Id::unique("shortcuts")).show(ctx, |ui| {
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 60.0).min(820.0);
+        ui.set_width(width);
+        // a dialog is at most 400 high unless told otherwise
+        ui.set_max_height(screen.height() - 80.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Keyboard Shortcuts").size(20.0).family(crate::markdown::bold()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(egui::Button::new(RichText::new("✕").size(16.0)).frame(false)).on_hover_text("Close").clicked();
+            });
+        });
+        ui.separator();
+        let column = |ui: &mut egui::Ui, groups: &[(&str, Vec<(String, String)>)]| {
+            for (title, rows) in groups {
+                ui.add_space(6.0);
+                ui.label(RichText::new(*title).strong().family(crate::markdown::bold()).size(15.0));
+                for (label, keys) in rows {
+                    egui::Sides::new().height(24.0).shrink_left().truncate().show(ui, |ui| ui.label(label), |ui| {
+                        egui::Frame::new().fill(faded(th().center_text, 0.08)).corner_radius(4).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| ui.label(RichText::new(keys).size(13.0)));
+                    });
+                }
+            }
+        };
+        egui::ScrollArea::vertical().max_height(screen.height() - 140.0).show(ui, |ui| {
+            if width < 640.0 {
+                column(ui, &left);
+                column(ui, &right);
+            } else {
+                ui.columns(2, |c| {
+                    column(&mut c[0], &left);
+                    column(&mut c[1], &right);
+                });
+            }
+        });
+    });
+    !close && !modal.should_close()
 }
 
 /// "Find Channels" (Ctrl+K): type part of a channel's or person's name; arrows choose, Enter

@@ -35,6 +35,8 @@ pub enum Ev {
     Calls { all: bool, list: Vec<(String, Vec<String>)> },
     /// How the call this app is in is going (call id, status).
     Call(u64, crate::call::Status),
+    /// What a search found: (terms, messages newest first or what went wrong).
+    SearchDone(String, Result<Vec<Post>, String>),
     /// Slash commands the server suggests for what was typed: (typed, [(command, hint, about)]).
     Commands(String, Vec<(String, String, String)>),
     /// A slash command ran; where to go now, if it says.
@@ -120,6 +122,8 @@ pub struct Session {
     goto: Option<String>,
     /// Something a slash command asks of the app itself ("settings", "logout").
     pub ask_app: Option<&'static str>,
+    /// The message search pane.
+    pub search: Search,
     /// The "Find Channels" dialog: what's typed and the chosen row.
     pub finder: Option<(String, usize)>,
     /// (channel, last read time) when the channel was opened with unread messages: the
@@ -214,6 +218,7 @@ impl Session {
             goto: None,
             ask_app: None,
             finder: None,
+            search: Search::default(),
             new_messages: None,
             typing: HashMap::new(),
             typed_at: None,
@@ -1142,7 +1147,7 @@ impl Session {
                     self.users.insert(u.id.clone(), u);
                 }
             }
-            Ev::Posts(cid, ps) => {
+            Ev::Posts(cid, mut ps) => {
                 self.want_users(ps.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>());
                 if self.channel.as_deref() == Some(&cid) {
                     self.pin_bottom_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
@@ -1152,6 +1157,12 @@ impl Session {
                             self.open_thread(&id);
                         }
                     }
+                }
+                // this page has no thread replies: keep those of the thread that's open
+                if let (Some(root), Some(old)) = (&self.thread, self.posts.remove(&cid)) {
+                    let have: HashSet<String> = ps.iter().map(|p| p.id.clone()).collect();
+                    ps.extend(old.into_iter().filter(|p| (&p.root_id == root || &p.id == root) && !have.contains(&p.id)));
+                    ps.sort_by_key(|p| p.create_at);
                 }
                 self.posts.insert(cid, ps);
             }
@@ -1211,6 +1222,16 @@ impl Session {
                     } else if let Some((_, s)) = self.in_call.as_mut() {
                         *s = status;
                     }
+                }
+            }
+            Ev::SearchDone(asked, found) => {
+                // an earlier search's late answer is dropped
+                if asked == self.search.asked {
+                    if let Ok(v) = &found {
+                        self.want_users(v.iter().map(|p| p.user_id.clone()).collect::<Vec<_>>());
+                    }
+                    self.search.busy = false;
+                    self.search.found = Some(found);
                 }
             }
             Ev::Commands(typed, list) => {
@@ -1449,7 +1470,22 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 const CALLS: &str = "com.mattermost.calls";
 
 /// Slash commands the web app does itself and this app has no counterpart for.
-const NOT_HERE: [&str; 8] = ["search", "shortcuts", "marketplace", "collapse", "expand", "call stats", "call logs", "call experimental"];
+const NOT_HERE: [&str; 6] = ["marketplace", "collapse", "expand", "call stats", "call logs", "call experimental"];
+
+/// The search pane: what's typed, and what the last search brought.
+#[derive(Default)]
+pub struct Search {
+    pub open: bool,
+    pub typed: String,
+    /// Put the cursor in the search box next frame.
+    pub focus: bool,
+    /// Showing Recent Mentions rather than a typed search.
+    pub mentions: bool,
+    /// The terms being searched or shown.
+    pub asked: String,
+    pub busy: bool,
+    pub found: Option<Result<Vec<Post>, String>>,
+}
 
 /// One row of "Find Channels": a channel, or a person (with or without a conversation yet).
 pub struct Found {
@@ -1582,6 +1618,11 @@ impl Session {
         let kind = self.channels.iter().find(|c| c.id == channel).map(|c| c.kind.clone()).unwrap_or_default();
         match (cmd.as_str(), sub) {
             ("/settings", _) => self.ask_app = Some("settings"),
+            ("/shortcuts", _) => self.ask_app = Some("shortcuts"),
+            ("/search", _) => {
+                self.open_search(text[name.len()..].trim());
+                self.run_search();
+            }
             ("/logout", _) => self.ask_app = Some("logout"),
             ("/leave", _) if !root.is_empty() => fail(self, "/leave doesn't work in threads. Use it in the channel instead."),
             // private channels ask first
@@ -1605,6 +1646,93 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Show the search pane with these terms in its box.
+    pub fn open_search(&mut self, typed: &str) {
+        self.thread = None;
+        self.search.open = true;
+        self.search.focus = true;
+        self.search.typed = typed.to_string();
+    }
+
+    /// Ctrl+F: search in the open channel, as in the web app.
+    pub fn search_here(&mut self) {
+        let place = self.current_channel().map(|c| match c.kind.as_str() {
+            "D" => format!("in:@{} ", self.user_name(c.name.split("__").find(|id| *id != self.me.id).unwrap_or(&self.me.id))),
+            "G" => format!("in:@{} ", c.display_name.replace(' ', "")),
+            _ => format!("in:{} ", c.name),
+        });
+        self.open_search(&place.unwrap_or_default());
+    }
+
+    pub fn run_search(&mut self) {
+        let terms = self.search.typed.trim().to_string();
+        if terms.is_empty() {
+            return;
+        }
+        self.search.mentions = false;
+        self.start_search(terms, false);
+    }
+
+    /// Ctrl+Shift+M: messages that mention this person.
+    pub fn recent_mentions(&mut self) {
+        self.open_search("");
+        self.search.mentions = true;
+        self.start_search(format!("@{}", self.me.username), true);
+    }
+
+    fn start_search(&mut self, terms: String, any: bool) {
+        self.search.asked = terms.clone();
+        self.search.busy = true;
+        self.search.found = None;
+        let team = self.command_team();
+        self.spawn(move |api| match api.search_posts(&team, &terms, any) {
+            Ok(v) => Ev::SearchDone(terms.clone(), Ok(v)),
+            Err(ApiError::Other(why)) => Ev::SearchDone(terms.clone(), Err(why)),
+            Err(e) => err_ev(e),
+        });
+    }
+
+    /// Go to a message a search found.
+    pub fn go_to_post(&mut self, p: Post) {
+        let team = self.teams.iter().find(|t| Some(&t.id) == self.team.as_ref()).map(|t| t.name.clone()).unwrap_or_default();
+        let link = format!("{}/{team}/pl/{}", self.url.trim_end_matches('/'), p.id);
+        self.apply(Ev::Permalink(Some(p), link), true);
+    }
+
+    /// The sidebar's lists as shown: favorites, channels of this team, direct messages.
+    pub fn sidebar(&self) -> [Vec<&Channel>; 3] {
+        let team = self.team.as_deref().unwrap_or_default();
+        let direct = |c: &Channel| c.kind == "D" || c.kind == "G";
+        let by_title = |c: &&Channel| self.channel_title(c).to_lowercase();
+        let mut favs: Vec<_> = self.channels.iter().filter(|c| (c.team_id == team || direct(c)) && self.is_favorite(&c.id)).collect();
+        favs.sort_by_key(by_title);
+        let mut chans: Vec<_> = self.channels.iter().filter(|c| !direct(c) && c.team_id == team && !self.is_favorite(&c.id)).collect();
+        chans.sort_by_key(by_title);
+        // closed conversations stay out of the list until a new message arrives
+        let mut dms: Vec<_> = self.channels.iter().filter(|c| direct(c) && !self.is_favorite(&c.id) && (!self.is_hidden(c) || self.channel.as_deref() == Some(&c.id))).collect();
+        dms.sort_by_key(|c| std::cmp::Reverse(c.last_post_at));
+        // "Number of direct messages to show" (Sidebar settings), 40 by default
+        dms.truncate(self.pref("sidebar_settings", "limit_visible_dms_gms").and_then(|v| v.parse().ok()).unwrap_or(40));
+        [favs, chans, dms]
+    }
+
+    /// Alt+Up / Alt+Down: the channel above or below in the sidebar; with Shift, the next unread one.
+    pub fn step_sidebar(&mut self, down: bool, unread: bool) {
+        let ids: Vec<(String, bool)> = self.sidebar().concat().iter().map(|c| (c.id.clone(), self.mentions(c) > 0 || (self.unread(c) && !self.is_muted(&c.id)))).collect();
+        let n = ids.len();
+        let Some(at) = ids.iter().position(|(id, _)| Some(id) == self.channel.as_ref()) else { return };
+        let next = (1..n).map(|k| if down { (at + k) % n } else { (at + n - k) % n }).find(|i| !unread || ids[*i].1);
+        if let Some(i) = next {
+            self.open_channel(&ids[i].0.clone());
+        }
+    }
+
+    /// Up in an empty message box edits your last message there; `root`: in that thread.
+    pub fn last_own_post(&self, channel: &str, root: &str) -> Option<String> {
+        let own = |p: &&Post| p.user_id == self.me.id && p.delete_at == 0 && p.kind.is_empty() && p.root_id == root;
+        self.posts.get(channel)?.iter().rev().find(own).map(|p| p.id.clone())
     }
 
     /// Go where a slash command says: a channel or person on this server, else the browser.
@@ -2068,8 +2196,8 @@ mod tests {
         let mut s = session();
         let cmd = |c: &str, hint: &str| (c.to_string(), hint.to_string(), format!("about {c}"));
         s.set_mention("main_box", Some("/".into()));
-        s.apply(Ev::Commands("/".into(), vec![cmd("away", ""), cmd("echo", "[text]"), cmd("search", "")]), true);
-        assert_eq!(s.mention_matches("main_box"), [("/away".into(), "about away".into()), ("/echo".into(), "[text]  about echo".into())], "no /search: this app can't");
+        s.apply(Ev::Commands("/".into(), vec![cmd("away", ""), cmd("echo", "[text]"), cmd("marketplace", "")]), true);
+        assert_eq!(s.mention_matches("main_box"), [("/away".into(), "about away".into()), ("/echo".into(), "[text]  about echo".into())], "no /marketplace: this app can't");
         s.set_mention("main_box", Some("/EC".into()));
         assert_eq!(s.mention_matches("main_box").len(), 1);
         s.set_mention("main_box", Some("/echo hi".into()));
@@ -2098,6 +2226,68 @@ mod tests {
         assert_eq!(s.channel.as_deref(), Some("random"), "goes where the command says");
         s.apply(Ev::CommandDone("/bsw/channels/brand-new".into()), true);
         assert_eq!(s.goto.as_deref(), Some("/bsw/channels/brand-new"), "waits for the channel list");
+    }
+
+    /// Search: /search and Ctrl+F fill the box, late answers are dropped, a result opens in place.
+    #[test]
+    fn search_messages() {
+        let mut s = session();
+        s.users.insert("bob".into(), User { id: "bob".into(), username: "bob".into(), ..Default::default() });
+        s.send("general", "/search from:bob plan", "");
+        assert!(s.search.open && s.search.busy);
+        assert_eq!(s.search.asked, "from:bob plan");
+        let hit: Post = serde_json::from_value(post("p7", "random", "bob", "", "the plan")).unwrap();
+        s.apply(Ev::SearchDone("older search".into(), Ok(vec![])), true);
+        assert!(s.search.busy, "another search's answer");
+        s.apply(Ev::SearchDone("from:bob plan".into(), Ok(vec![hit.clone()])), true);
+        assert!(!s.search.busy);
+        s.go_to_post(hit);
+        assert_eq!(s.channel.as_deref(), Some("random"));
+        assert_eq!(s.jump.as_ref().map(|j| j.0.as_str()), Some("p7"));
+        assert!(s.search.open, "the results stay");
+        s.search_here();
+        assert_eq!(s.search.typed, "in:random ");
+        s.open_channel("dm");
+        s.search_here();
+        assert_eq!(s.search.typed, "in:@bob ");
+    }
+
+    /// A channel page arriving after its open thread leaves the thread's replies alone.
+    #[test]
+    fn channel_reload_keeps_the_open_thread() {
+        let mut s = session();
+        let p = |id: &str, root: &str| serde_json::from_value::<Post>(post(id, "general", "bob", root, "x")).unwrap();
+        s.thread = Some("root".into());
+        s.apply(Ev::Thread(vec![p("root", ""), p("reply", "root")]), true);
+        s.apply(Ev::Posts("general".into(), vec![p("root", ""), p("other", "")]), true);
+        let mut ids: Vec<_> = s.posts["general"].iter().map(|p| p.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["other", "reply", "root"]);
+        s.thread = None;
+        s.apply(Ev::Posts("general".into(), vec![p("root", "")]), true);
+        assert_eq!(s.posts["general"].len(), 1);
+    }
+
+    /// Alt+Up/Down follow the sidebar from top to bottom; with Shift only unread channels count.
+    #[test]
+    fn keyboard_through_the_sidebar() {
+        let mut s = session();
+        s.users.insert("bob".into(), User { id: "bob".into(), username: "bob".into(), ..Default::default() });
+        s.step_sidebar(true, false);
+        assert_eq!(s.channel.as_deref(), Some("random"));
+        s.step_sidebar(true, false);
+        assert_eq!(s.channel.as_deref(), Some("dm"));
+        s.step_sidebar(true, false);
+        assert_eq!(s.channel.as_deref(), Some("general"), "round to the top");
+        s.step_sidebar(true, true);
+        assert_eq!(s.channel.as_deref(), Some("general"), "nothing unread");
+        s.members.get_mut("dm").unwrap().msg_count = 1;
+        s.step_sidebar(true, true);
+        assert_eq!(s.channel.as_deref(), Some("dm"));
+        let mine = |id: &str, root: &str| serde_json::from_value::<Post>(post(id, "dm", "me", root, "x")).unwrap();
+        s.posts.insert("dm".into(), vec![mine("a", ""), mine("b", "a")]);
+        assert_eq!(s.last_own_post("dm", "").as_deref(), Some("a"));
+        assert_eq!(s.last_own_post("dm", "a").as_deref(), Some("b"));
     }
 
     #[test]
