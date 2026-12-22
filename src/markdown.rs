@@ -8,12 +8,21 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
 struct Style {
     strong: bool,
     em: bool,
     strike: bool,
     heading: Option<f32>,
+}
+
+/// Adds text to the paragraph. The reader hands text over in pieces (around an escaped `\_`, say);
+/// pieces that look alike are joined, so a link stays one link instead of several side by side.
+fn push_text(spans: &mut Vec<(String, Style, Option<String>)>, text: &str, style: Style, link: &Option<String>) {
+    match spans.last_mut() {
+        Some((t, s, l)) if *s == style && l == link => t.push_str(text),
+        _ => spans.push((text.to_string(), style, link.clone())),
+    }
 }
 
 enum Block {
@@ -98,7 +107,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, link: Color32, me: &str, emoji: &mut 
             }
             Event::Text(t) => match &mut code {
                 Some(c) => c.push_str(&t),
-                None => spans.push((t.to_string(), style, link_to.clone())),
+                None => push_text(&mut spans, &t, style, &link_to),
             },
             Event::Code(t) => spans.push((t.to_string(), Style { heading: Some(0.0), ..style }, None)),
             // Mattermost keeps single line breaks
@@ -355,6 +364,23 @@ pub fn is_special_mention(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `[a\_b](url)` arrives as three pieces of text; the link is one.
+    #[test]
+    fn link_text_stays_whole() {
+        use pulldown_cmark::{Event, Parser};
+        let mut spans = vec![];
+        let url = Some("https://example.com/a_b".to_string());
+        for e in Parser::new(r"[https://example.com/1xeArkK-\_aQzzx](https://example.com/a_b)") {
+            if let Event::Text(t) = e {
+                super::push_text(&mut spans, &t, super::Style::default(), &url);
+            }
+        }
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, "https://example.com/1xeArkK-_aQzzx");
+        super::push_text(&mut spans, " more", super::Style::default(), &None);
+        assert_eq!(spans.len(), 2, "plain text after it stays apart");
+    }
+
     #[test]
     fn special_mentions() {
         assert!(super::is_special_mention("all"));
