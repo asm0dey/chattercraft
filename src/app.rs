@@ -243,6 +243,12 @@ impl App {
                 crate::session::Ev::CallMic(_, Err(why)) | crate::session::Ev::CommandFailed(.., why) | crate::session::Ev::Call(_, crate::call::Status::Ended(why)) if !why.is_empty() => Some((why.clone(), true)),
                 _ => None,
             };
+            // a notification was clicked: its server, and the window to the front
+            if matches!(ev, crate::session::Ev::NoteClicked(_)) {
+                self.cfg.last_active_server = i;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             let expired = matches!(ev, crate::session::Ev::Expired);
             let logged_in = matches!(ev, crate::session::Ev::LoggedIn(..));
             let s = &mut self.sessions[i];
@@ -261,12 +267,11 @@ impl App {
             if let Some(name) = sound {
                 crate::sound::play(&name);
             }
-            if let Some((title, body)) = notify {
+            if let Some((title, body, about)) = notify {
                 // "{serverName}: {title}" as in the original (index.js @1534200)
                 let summary = format!("{}: {}", self.cfg.servers.get(i).map(|s| s.name.as_str()).unwrap_or(""), title);
-                std::thread::spawn(move || {
-                    let _ = notify_rust::Notification::new().appname(APP_NAME).summary(&summary).body(&body).show();
-                });
+                let bus = self.bus.clone();
+                std::thread::spawn(move || show_note(&summary, &body, || bus.send(sid, crate::session::Ev::NoteClicked(Box::new(about)))));
             }
         }
     }
@@ -1400,6 +1405,17 @@ fn apply_actions(s: &mut Session, actions: Vec<Action>, download_dir: &str) {
             Action::Save(id, on) => s.set_saved(&id, on),
         }
     }
+}
+
+/// Shows a desktop notification and waits (on its own thread) until it's clicked or closed.
+fn show_note(summary: &str, body: &str, clicked: impl FnOnce()) {
+    // "default" is a click on the notification itself (Linux needs it listed to report it)
+    let Ok(shown) = notify_rust::Notification::new().appname(APP_NAME).summary(summary).body(body).action("default", "Open").show() else { return };
+    shown.wait_for_action(|action| {
+        if action != "__closed" {
+            clicked();
+        }
+    });
 }
 
 fn initials(name: &str) -> String {
@@ -3529,6 +3545,42 @@ mod narrow_tests {
         });
         out.textures_delta.clear();
         assert!(width > 100.0 && width <= 241.0, "{width}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod note_tests {
+    /// Run as `dbus-run-session -- cargo test note_click -- --ignored`: a stand-in for the desktop's
+    /// notification service, on a private bus, clicks the notification; the app is told.
+    #[test]
+    #[ignore]
+    fn note_click_is_reported() {
+        struct Desktop(std::sync::mpsc::Sender<Vec<String>>);
+        #[zbus::interface(name = "org.freedesktop.Notifications")]
+        impl Desktop {
+            #[allow(clippy::too_many_arguments)]
+            fn notify(&self, _app: String, _replaces: u32, _icon: String, _summary: String, _body: String, actions: Vec<String>, _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>, _timeout: i32) -> u32 {
+                let _ = self.0.send(actions);
+                7
+            }
+            #[zbus(signal)]
+            async fn action_invoked(e: &zbus::object_server::SignalEmitter<'_>, id: u32, action: &str) -> zbus::Result<()>;
+        }
+        // never on the desktop's own bus, where a real notification would pop up
+        if !std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|a| a.contains("guid=")) {
+            eprintln!("skipped: run it with dbus-run-session");
+            return;
+        }
+        let (tx, asked) = std::sync::mpsc::channel();
+        let desktop = zbus::blocking::connection::Builder::session().unwrap().name("org.freedesktop.Notifications").unwrap().serve_at("/org/freedesktop/Notifications", Desktop(tx)).unwrap().build().unwrap();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || super::show_note("Server: bob", "lunch?", move || done_tx.send(()).unwrap()));
+        let actions = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("the notification was shown");
+        assert_eq!(actions, ["default", "Open"], "a click on it is asked for");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let iface = desktop.object_server().interface::<_, Desktop>("/org/freedesktop/Notifications").unwrap();
+        zbus::block_on(Desktop::action_invoked(iface.signal_emitter(), 7, "default")).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(5)).expect("the click is reported");
     }
 }
 

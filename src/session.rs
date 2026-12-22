@@ -45,6 +45,8 @@ pub enum Ev {
     CommandDone(String),
     /// A slash command didn't run: its text goes back to the message box (channel, thread, text, why).
     CommandFailed(String, String, String, String),
+    /// A desktop notification about this message was clicked.
+    NoteClicked(Box<Post>),
     /// A message a link pointed to (None: can't see it), and the link, for the browser then.
     Permalink(Option<Post>, String),
 }
@@ -1070,7 +1072,7 @@ impl Session {
     }
 
     /// Applies a background result. Returns a desktop notification to show, if any.
-    pub fn apply(&mut self, ev: Ev, focused_here: bool) -> Option<(String, String)> {
+    pub fn apply(&mut self, ev: Ev, focused_here: bool) -> Option<Note> {
         match ev {
             Ev::LoggedIn(token, me) => {
                 self.sso_alive = None;
@@ -1261,6 +1263,7 @@ impl Session {
                     *draft = text;
                 }
             }
+            Ev::NoteClicked(p) => self.go_to_post(*p),
             Ev::Permalink(post, link) => {
                 let channel = post.as_ref().and_then(|p| self.channels.iter().find(|c| c.id == p.channel_id).cloned());
                 let (Some(p), Some(c)) = (post, channel) else {
@@ -1322,7 +1325,7 @@ impl Session {
         None
     }
 
-    fn apply_ws(&mut self, v: Value, focused_here: bool) -> Option<(String, String)> {
+    fn apply_ws(&mut self, v: Value, focused_here: bool) -> Option<Note> {
         let event = v["event"].as_str().unwrap_or_default();
         let data = &v["data"];
         let post_of = |d: &Value| d["post"].as_str().and_then(|s| serde_json::from_str::<Post>(s).ok());
@@ -1360,6 +1363,7 @@ impl Session {
                 self.want_users([p.user_id.clone()]);
                 let sender = data["sender_name"].as_str().unwrap_or_default().trim_start_matches('@').to_string();
                 let text = p.message.clone();
+                let about = p.clone();
                 self.add_post(p, true);
                 if let Some(c) = self.channels.iter_mut().find(|c| c.id == cid) {
                     c.total_msg_count += 1;
@@ -1400,7 +1404,7 @@ impl Session {
                         _ => data["channel_display_name"].as_str().unwrap_or_default().to_string(),
                     };
                     let body = if kind == "D" { text } else { format!("@{sender}: {text}") };
-                    return Some((title, body));
+                    return Some((title, body, about));
                 }
             }
             "post_edited" => {
@@ -1489,6 +1493,9 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 }
 
 const CALLS: &str = "com.mattermost.calls";
+
+/// A desktop notification to show: title, text, and the message it's about.
+pub type Note = (String, String, Post);
 
 /// Slash commands the web app does itself and this app has no counterpart for.
 const NOT_HERE: [&str; 6] = ["marketplace", "collapse", "expand", "call stats", "call logs", "call experimental"];
@@ -2024,7 +2031,7 @@ mod tests {
     fn mention_elsewhere_counts_and_notifies() {
         let mut s = session();
         let note = s.apply(posted(post("p1", "random", "bob", "", "hi @me"), "O", &["me"], "bob"), true);
-        assert_eq!(note, Some(("Random".into(), "@bob: hi @me".into())));
+        assert_eq!(note.map(|n| (n.0, n.1)), Some(("Random".into(), "@bob: hi @me".into())));
         let random = s.channels.iter().find(|c| c.id == "random").unwrap();
         assert!(s.unread(random));
         assert_eq!(s.mentions(random), 1);
@@ -2034,7 +2041,7 @@ mod tests {
     #[test]
     fn plain_message_elsewhere_is_unread_without_notification() {
         let mut s = session();
-        assert_eq!(s.apply(posted(post("p1", "random", "bob", "", "hello"), "O", &[], "bob"), true), None);
+        assert!(s.apply(posted(post("p1", "random", "bob", "", "hello"), "O", &[], "bob"), true).is_none());
         let random = s.channels.iter().find(|c| c.id == "random").unwrap();
         assert!(s.unread(random));
         assert_eq!(s.mentions(random), 0);
@@ -2043,7 +2050,7 @@ mod tests {
     #[test]
     fn message_in_the_open_channel_is_read_at_once() {
         let mut s = session();
-        assert_eq!(s.apply(posted(post("p1", "general", "bob", "", "hi @me"), "O", &["me"], "bob"), true), None);
+        assert!(s.apply(posted(post("p1", "general", "bob", "", "hi @me"), "O", &["me"], "bob"), true).is_none());
         let general = s.channels.iter().find(|c| c.id == "general").unwrap();
         assert!(!s.unread(general));
         assert_eq!(s.posts["general"].len(), 1);
@@ -2058,7 +2065,7 @@ mod tests {
     #[test]
     fn own_messages_never_notify_or_unread() {
         let mut s = session();
-        assert_eq!(s.apply(posted(post("p1", "random", "me", "", "@me note to self"), "O", &["me"], "me"), true), None);
+        assert!(s.apply(posted(post("p1", "random", "me", "", "@me note to self"), "O", &["me"], "me"), true).is_none());
         let random = s.channels.iter().find(|c| c.id == "random").unwrap();
         assert!(!s.unread(random));
     }
@@ -2067,7 +2074,13 @@ mod tests {
     fn direct_message_notifies_with_the_sender_as_title() {
         let mut s = session();
         let note = s.apply(posted(post("p1", "dm", "bob", "", "lunch?"), "D", &[], "bob"), true);
-        assert_eq!(note, Some(("bob".into(), "lunch?".into())));
+        let (title, body, about) = note.unwrap();
+        assert_eq!((title.as_str(), body.as_str()), ("bob", "lunch?"));
+        // clicking the notification opens that message
+        s.open_channel("general");
+        s.apply(Ev::NoteClicked(Box::new(about)), true);
+        assert_eq!(s.channel.as_deref(), Some("dm"));
+        assert_eq!(s.jump.as_ref().map(|j| j.0.as_str()), Some("p1"));
     }
 
     #[test]
